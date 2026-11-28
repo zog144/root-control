@@ -318,6 +318,38 @@ class BuildBackend:
                     with item.open('rb') as stream: os.fsync(stream.fileno())
             synchronize_directory(Path(current))
 
+    def registration_absence(self, *, project_root, resource_id, _peer):
+        """Prove no privileged resource footprint on the serialized mutation lane.
+
+        The ordinary status endpoint only reports manifest presence. Here an
+        empty, partial or forgotten resource is unresolved, not absent. No
+        registration, release, filesystem cleanup or PID1 action is performed.
+        """
+        authenticated_build_peer(_peer)
+        root, _, _ = self.systemd._project(project_root)
+        if str(root) != str(project_root) or not root.is_dir():
+            raise SystemdBackendError('pre-registration absence: invalid Project')
+        check_peer_access(root, _peer, 5, label='build Project')
+        resource = self.resource_path(root, resource_id)
+        def result(state):
+            return {'resource_id': resource_id, 'state': state}
+        if self._forget_record(resource) is not None:
+            return result('unresolved')
+        try:
+            resource.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return result('unresolved')
+        # A failed atomic marker publication can leave a .pending sibling.
+        # Do not claim absence when any exact-resource sidecar remains.
+        try:
+            if any(p.name.startswith(resource.name + '.') for p in resource.parent.iterdir()):
+                return result('unresolved')
+        except FileNotFoundError:
+            pass
+        return result('absent')
+
     def registration_status(self, *, project_root, resource_id):
         """Atomic durable snapshot; safe on the independent inspection lane."""
         resource = self.resource_path(project_root, resource_id)
