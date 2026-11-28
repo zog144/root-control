@@ -1,0 +1,44 @@
+name: Receiver runtime launcher source verification
+on:
+  push:
+    branches: [regular/issuer-trusted-launcher-20261128]
+  pull_request:
+    branches: [review/issuer-unified-https-receiver-20261029]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-install
+          ref: c9b341de8d3c5102dde76c3497786c57d8dae00c
+          path: companions/host-install
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify exact companion and unchanged receiver
+        run: |
+          test "$(git -C companions/host-install rev-parse HEAD)" = c9b341de8d3c5102dde76c3497786c57d8dae00c
+          test "$(git hash-object companions/host-install/tools/verify_issuer_receiver_capsule.py)" = 38bf5b469f750b3fc98fb2667a6b462bc1967ab8
+          test "$(git hash-object src/zog/root_control/issuer_https_receiver.py)" = d68af4e4b1f182f1c2eef6fc2dce785f8a0d7e98
+          python -m py_compile tools/launch_issuer_receiver_runtime.py
+      - name: Test source gates only
+        run: |
+          python -m pip install 'pytest>=8,<10'
+          python -m pytest -q tests/test_receiver_runtime_launcher.py
+      - name: State acceptance scope
+        if: always()
+        run: |
+          echo 'Synthetic parser and ordering tests only; no actual verity mount, native target exec, credential, or production activation.' >> "$GITHUB_STEP_SUMMARY"
