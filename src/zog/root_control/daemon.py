@@ -19,6 +19,7 @@ DEFAULT_SOCKET = Path("/run/zog/root-control.sock")
 # boundary. This is envelope metadata, never a backend request/identity field.
 BUILD_RPC_CONTRACT = "zog-build-inherited-peer-v2"
 _BUILD_RPC_FIELDS = {
+    "build_registration_absence": {"resource_id"},
     "build_register": {"resource_id", "prepared_root", "source_directory",
                        "output_directory", "input_manifest_id"},
     "build_prepare": {"job_id", "request"},
