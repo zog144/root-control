@@ -1,0 +1,379 @@
+"""Root-only, independent receiver runtime launcher candidate.
+
+Run with trusted OS Python -I -S -B, not the candidate interpreter.
+Only the isolated runtime-check operation is currently enabled. No credential
+operation or activation grant is manufactured by this program.
+"""
+import ctypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import subprocess
+import sys
+
+APPROVAL = Path("/etc/zog/receiver-runtime/approval.json")
+MANIFEST = Path("/etc/zog/receiver-runtime/manifest.json")
+CAPSULE = Path("/run/zog/receiver-runtime/capsule")
+VERIFIER = Path("/usr/libexec/zog/verify_issuer_receiver_capsule.py")
+VERIFIER_BLOB = "38bf5b469f750b3fc98fb2667a6b462bc1967ab8"
+DMSETUP = "/usr/sbin/dmsetup"
+READELF = "/usr/bin/readelf"
+SCHEMA = "zog-issuer-receiver-launch-approval-v1"
+CAPSULE_SCHEMA = "zog-issuer-receiver-preimport-capsule-v1"
+PYTHON = "/usr/bin/python3.12"
+PATHS = ["/usr/lib/python3.12", "/usr/lib/python3.12/lib-dynload",
+         "/opt/zog/receiver-site"]
+ENV = {"PATH": "/usr/bin:/usr/sbin", "LANG": "C", "LC_ALL": "C"}
+HEX = re.compile(r"[0-9a-f]{64}\Z")
+LIB_DIRS = ("lib64", "usr/lib64", "lib", "usr/lib",
+            "lib/x86_64-linux-gnu", "usr/lib/x86_64-linux-gnu")
+# These are not an authorization to deliver a real credential.
+PRODUCTION_ACTIVATION = False
+
+
+class Hold(RuntimeError):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise Hold(message)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def unique(pairs):
+    value = {}
+    for k, v in pairs:
+        require(k not in value, "duplicate approval key")
+        value[k] = v
+    return value
+
+
+def approval(raw):
+    value = json.loads(raw, object_pairs_hook=unique)
+    require(type(value) is dict and canonical(value) == raw and set(value) == {
+        "schema", "operation", "manifest_sha256", "verifier_sha256",
+        "verity_root_hash", "verity_table_sha256", "python_soabi"},
+        "invalid closed launch approval")
+    require(value["schema"] == SCHEMA and value["operation"] == "runtime-check",
+            "operation not enabled by launcher")
+    for k in ("manifest_sha256", "verifier_sha256", "verity_root_hash",
+              "verity_table_sha256"):
+        require(type(value[k]) is str and HEX.fullmatch(value[k]),
+                "invalid approval digest")
+    require(value["python_soabi"] == "cpython-312-x86_64-linux-gnu",
+            "unsupported approved Python ABI")
+    return value
+
+
+def protected(st, directory):
+    require((stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
+            and st.st_uid == st.st_gid == 0 and not st.st_mode & 0o7022
+            and (directory or st.st_nlink == 1), "unprotected launcher input")
+
+
+def open_dir(path):
+    require(path.is_absolute() and path == Path(os.path.normpath(path)),
+            "noncanonical launcher path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        protected(os.fstat(fd), True)
+        for part in path.parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                            os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            protected(os.fstat(fd), True)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_protected(path, limit, private=False):
+    parent = open_dir(path.parent)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK |
+                     os.O_CLOEXEC, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            protected(before, False)
+            require(not private or stat.S_IMODE(before.st_mode) == 0o600,
+                    "approval is not private")
+            require(before.st_size <= limit, "launcher input too large")
+            raw = stream.read(limit + 1)
+            after = os.fstat(stream.fileno())
+            named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            fields = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mode,
+                                s.st_uid, s.st_gid, s.st_mtime_ns, s.st_ctime_ns)
+            require(len(raw) == before.st_size and fields(before) == fields(after)
+                    == fields(named), "launcher input changed")
+            return raw
+    finally:
+        os.close(parent)
+
+
+def mountinfo(raw):
+    result = []
+    for line in raw.splitlines():
+        left, right = line.split(" - ", 1)
+        a, b = left.split(), right.split()
+        require(len(a) >= 6 and len(b) == 3, "invalid mountinfo")
+        decode = lambda s: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), s)
+        result.append(dict(id=int(a[0]), device=a[2], root=decode(a[3]),
+                           path=decode(a[4]), options=set(a[5].split(",")),
+                           propagation=a[6:], fs=b[0], super=set(b[2].split(","))))
+    return result
+
+
+def selected_mount(rows, path, mount_id):
+    matches = [r for r in rows if r["id"] == mount_id]
+    require(len(matches) == 1, "selected mount missing")
+    m = matches[0]
+    require(m["path"] == str(path) and m["root"] == "/" and
+            m["fs"] in {"ext4", "squashfs", "erofs"} and
+            "ro" in m["options"] and "ro" in m["super"] and
+            not m["propagation"], "capsule is not a private read-only filesystem")
+    require(not any(r["path"].startswith(str(path) + "/") or
+                    (r["path"] == str(path) and r["id"] != mount_id)
+                    for r in rows), "nested or shadow capsule mount")
+    require(not any(r["device"] == m["device"] and
+                    ("rw" in r["options"] or "rw" in r["super"]) for r in rows),
+            "writable capsule device alias")
+    require(re.fullmatch(r"[0-9]+:[0-9]+", m["device"]), "invalid mount device")
+    return m
+
+
+def verity_table(table, status, approved):
+    # Restrict v1 to a single strict verity target, no optional ignore/restart
+    # behavior, no FEC, no alternate root-hash algorithm.
+    require(digest(table.encode("ascii")) == approved["verity_table_sha256"],
+            "verity table differs from approval")
+    fields = table.split()
+    require(len(fields) in (13, 14) and fields[0] == "0" and
+            fields[2:4] == ["verity", "1"] and fields[10] == "sha256" and
+            fields[11] == approved["verity_root_hash"] and
+            (len(fields) == 13 or fields[13] == "0") and
+            all(fields[i].isdigit() and int(fields[i]) > 0 for i in (1, 6, 7, 8))
+            and fields[9].isdigit(), "unsupported or unapproved verity target")
+    require(status.split() == [fields[0], fields[1], "verity", "V"],
+            "verity device is not reporting verified status")
+
+
+def command(argv):
+    result = subprocess.run(argv, env=ENV, cwd="/", stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            check=False, timeout=30)
+    require(result.returncode == 0 and not result.stderr and
+            len(result.stdout) <= 4 * 1024 * 1024,
+            "trusted runtime inspection command failed")
+    return result.stdout.decode("ascii", errors="strict")
+
+
+def mount_identity(fd, approved):
+    info = Path("/proc/self/fdinfo/" + str(fd)).read_text()
+    ids = re.findall(r"^mnt_id:\s+([0-9]+)$", info, re.M)
+    require(len(ids) == 1, "cannot determine descriptor mount identity")
+    m = selected_mount(mountinfo(Path("/proc/self/mountinfo").read_text()),
+                       CAPSULE, int(ids[0]))
+    st = os.fstat(fd)
+    require(m["device"] == f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}",
+            "mount descriptor device differs")
+    device = Path("/sys/dev/block") / m["device"]
+    require((device / "ro").read_text().strip() == "1" and
+            (device / "dm/uuid").read_text().strip().startswith("CRYPT-VERITY-"),
+            "capsule is not an approved read-only verity mapping")
+    major, minor = m["device"].split(":")
+    selector = ["--major", major, "--minor", minor]
+    verity_table(command([DMSETUP, "table", *selector]),
+                 command([DMSETUP, "status", *selector]), approved)
+    return (m["id"], st.st_dev, st.st_ino)
+
+
+def verifier(raw, approved, manifest):
+    require(digest(raw) == approved["verifier_sha256"] and
+            hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw,
+                         usedforsecurity=False).hexdigest() == VERIFIER_BLOB,
+            "independent verifier source differs")
+    require(digest(manifest) == approved["manifest_sha256"],
+            "independent manifest differs")
+    # The only evaluated code is the independently pinned host-install
+    # verifier, in this already trusted OS interpreter. No target import.
+    namespace = {"__name__": "_pinned_capsule_verifier", "__file__": str(VERIFIER)}
+    exec(compile(raw, str(VERIFIER), "exec"), namespace)
+    report = namespace["verify"](str(CAPSULE), manifest, approved["manifest_sha256"])
+    require(report["schema"] == CAPSULE_SCHEMA and
+            report["manifest_sha256"] == approved["manifest_sha256"] and
+            report["launch_python_flags"] == ["-I", "-S", "-B"] and
+            report["allowed_import_paths"] == PATHS and
+            all(report[k] is False for k in ("target_interpreter_executed",
+                "receiver_imported", "native_immutable_mount_verified",
+                "production_activation_authorized")), "unexpected verifier result")
+    return report
+
+
+def elf_dependencies(output):
+    require("ELF64" in output and "little endian" in output and
+            "Advanced Micro Devices X86-64" in output, "unsupported ELF ABI")
+    require(not re.search(r"\((?:RPATH|RUNPATH|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\)", output),
+            "unsupported dynamic loader search or audit directive")
+    interpreters = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", output)
+    require(len(interpreters) <= 1, "ambiguous ELF interpreter")
+    needed = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", output)
+    require(len(needed) == len(re.findall(r"\(NEEDED\)", output)) and
+            all(re.fullmatch(r"[A-Za-z0-9_.+-]+", n) and n not in (".", "..")
+                for n in needed), "invalid ELF dependency name")
+    return (interpreters[0] if interpreters else None, needed)
+
+
+def inspect_elf(manifest):
+    rows = json.loads(manifest, object_pairs_hook=unique)["files"]
+    files = {name[len("rootfs/"):]: row for name, row in rows.items()
+             if name.startswith("rootfs/") and row["kind"] == "file"}
+    require(not any(p in files for p in ("etc/ld.so.preload", "etc/ld.so.cache",
+                "etc/ld.so.conf", "usr/pyvenv.cfg", "usr/bin/pyvenv.cfg",
+                "pyvenv.cfg")), "unsupported loader or interpreter override")
+    elves = {}
+    for p in sorted(files):
+        with (CAPSULE / "rootfs" / p).open("rb") as stream:
+            magic = stream.read(4)
+        if magic == b"\x7fELF":
+            elves[p] = elf_dependencies(command(
+                [READELF, "-W", "-h", "-l", "-d", str(CAPSULE / "rootfs" / p)]))
+    target = PYTHON.lstrip("/")
+    require(target in elves and elves[target][0], "target Python is not dynamic ELF")
+    for interp, needed in elves.values():
+        if interp:
+            require(interp.startswith("/") and interp.lstrip("/") in elves and
+                    interp == "/" + str(Path(interp.lstrip("/"))),
+                    "ELF interpreter not in verified runtime")
+        for name in needed:
+            choices = [d + "/" + name for d in LIB_DIRS if d + "/" + name in elves]
+            require(len(choices) == 1, "ELF dependency absent or ambiguous")
+    return len(elves)
+
+
+# Constant bootstrap; no user-supplied command/module/args. Even the production
+# receiver remains disabled. No credential/Project/STATE or host socket mounts.
+BOOTSTRAP = r"""
+import sys
+expected = ['/usr/lib/python312.zip', '/usr/lib/python3.12',
+            '/usr/lib/python3.12/lib-dynload']
+if (sys.version_info[:2] != (3, 12) or sys.executable != '/usr/bin/python3.12'
+        or not sys.flags.isolated or not sys.flags.no_site
+        or not sys.flags.dont_write_bytecode or sys.path != expected):
+    raise SystemExit('receiver runtime startup differs')
+sys.path[:] = expected[1:] + ['/opt/zog/receiver-site']
+import os, sysconfig, ssl, hashlib, requests, cryptography
+from zog.root_control import issuer_https_receiver
+if (sysconfig.get_config_var('SOABI') != 'cpython-312-x86_64-linux-gnu'
+        or os.path.lexists(expected[0]) or issuer_https_receiver.LIVE_NETWORK_ACTIVATION
+        is not False):
+    raise SystemExit('receiver runtime ABI or activation differs')
+for module in tuple(sys.modules.values()):
+    path = getattr(module, '__file__', None)
+    if path is not None and not any(path.startswith(p + '/') for p in sys.path):
+        raise SystemExit('receiver import outside selected runtime')
+print('receiver-runtime-check: passed; production activation disabled')
+"""
+
+
+def private_namespaces():
+    # CLONE_NEWNS | CLONE_NEWNET. The check must have no Host network.
+    os.unshare(0x00020000 | 0x40000000)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # MS_REC | MS_PRIVATE, stop propagation from/to other mount namespaces.
+    require(libc.mount(None, b"/", None, ctypes.c_ulong(16384 | (1 << 18)), None)
+            == 0, "cannot establish private mount propagation")
+
+
+def restrict_and_exec(rootfd):
+    # Trusted OS libc is loaded before chroot. No target ctypes/library
+    # resolution occurs while mount/chroot administration is still available.
+    libc = ctypes.CDLL(None, use_errno=True)
+    last_cap = int(Path("/proc/sys/kernel/cap_last_cap").read_text())
+    require(0 <= last_cap <= 63, "unsupported capability range")
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    nullfd = os.open("/dev/null", os.O_RDONLY | os.O_CLOEXEC)
+    os.dup2(nullfd, 0)
+    os.close(nullfd)
+    fds = [int(n) for n in os.listdir("/proc/self/fd") if n.isdecimal()]
+    os.fchdir(rootfd)
+    os.chroot(".")
+    os.chdir("/")
+    root = os.stat("/")
+    opened = os.fstat(rootfd)
+    require((root.st_dev, root.st_ino) == (opened.st_dev, opened.st_ino),
+            "chroot does not identify verified root")
+    # Drop all bounding, ambient, effective, permitted and inheritable caps.
+    for cap in range(last_cap + 1):
+        require(libc.prctl(24, cap, 0, 0, 0) == 0, "cannot drop bounding capability")
+    require(libc.prctl(47, 4, 0, 0, 0) == 0, "cannot clear ambient capabilities")
+    require(libc.prctl(38, 1, 0, 0, 0) == 0, "cannot set no-new-privileges")
+    class Header(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_uint32), ("pid", ctypes.c_int)]
+    class Data(ctypes.Structure):
+        _fields_ = [("effective", ctypes.c_uint32), ("permitted", ctypes.c_uint32),
+                    ("inheritable", ctypes.c_uint32)]
+    require(libc.capset(ctypes.byref(Header(0x20080522, 0)),
+                       (Data * 2)()) == 0, "cannot clear process capabilities")
+    for fd in fds:
+        if fd > 2:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    os.execve(PYTHON, [PYTHON, "-I", "-S", "-B", "-c", BOOTSTRAP], ENV)
+
+
+def main():
+    require(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 0
+            and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
+            and len(sys.argv) == 1, "trusted root isolated launcher required")
+    selected = approval(read_protected(APPROVAL, 16384, private=True))
+    raw = read_protected(VERIFIER, 1024 * 1024)
+    manifest = read_protected(MANIFEST, 64 * 1024 * 1024)
+    private_namespaces()
+    fd = open_dir(CAPSULE)
+    try:
+        before = mount_identity(fd, selected)
+        report = verifier(raw, selected, manifest)
+        inspect_elf(manifest)
+        rootfd = os.open("rootfs", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                         os.O_CLOEXEC, dir_fd=fd)
+        try:
+            named = open_dir(CAPSULE)
+            try:
+                require(mount_identity(named, selected) == before ==
+                        mount_identity(fd, selected), "verified mount changed")
+                require(os.fstat(rootfd).st_dev == os.fstat(fd).st_dev,
+                        "candidate root is on another filesystem")
+            finally:
+                os.close(named)
+            require(report["manifest_sha256"] == selected["manifest_sha256"],
+                    "verification result lost binding")
+            restrict_and_exec(rootfd)
+        finally:
+            os.close(rootfd)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (Hold, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        # No untrusted strings, paths, or credential material in error output.
+        raise SystemExit("receiver runtime launch HOLD") from None
