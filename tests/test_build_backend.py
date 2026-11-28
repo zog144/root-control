@@ -258,11 +258,34 @@ def test_registered_workspace_uses_authenticated_peer_not_daemon_uid(registered,
     output = second / 'output'
     source.mkdir()
     output.mkdir()
+    # This runner created the synthetic privileged store before we mock
+    # the daemon identity. Simulate the matching ownership of only the
+    # two controller-owned directories, not the Project or workspaces.
+    real_uid = os.geteuid()
     monkeypatch.setattr(os, 'geteuid', lambda: 0)
     monkeypatch.setattr(os, 'getegid', lambda: 0)
-    backend.register(project_root=args['project_root'], resource_id='d'*32,
-                     prepared_root=prepared, source_directory=source,
-                     output_directory=output, input_manifest_id='second-manifest')
+    registration = dict(project_root=args['project_root'], resource_id='d'*32,
+                        prepared_root=prepared, source_directory=source,
+                        output_directory=output, input_manifest_id='second-manifest')
+    if real_uid != 0:
+        # The inconsistent fixture itself must remain rejected.
+        with pytest.raises(SystemdBackendError, match='untrusted build forget directory'):
+            backend.register(**registration)
+        assert not backend.resource_path(args['project_root'], 'd'*32).exists()
+    protected = {backend.directory, backend.area(args['project_root'])}
+    original_lstat = Path.lstat
+
+    def daemon_owned_lstat(path):
+        info = original_lstat(path)
+        if path in protected:
+            fields = list(info)
+            fields[4] = 0  # st_uid
+            fields[5] = 0  # st_gid
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, 'lstat', daemon_owned_lstat)
+    backend.register(**registration)
     assert not any(path == source or path == output
                    for path,_,_ in backend.test_ownership)
     assert backend.registration_status(project_root=args['project_root'],
