@@ -1,0 +1,20 @@
+# Task #55 — trusted receiver launcher, source candidate
+
+This separate branch is stacked on root-control #16 exact 7cea07336aacee09449597ac208ba5207ed2e51f, without changing the accepted disposable receiver. Host-install #54 exact c9b341de8d3c5102dde76c3497786c57d8dae00c supplies the independent verifier and its existing capsule manifest format. Task #54's final producer/outer approval has not yet been published; the following outer format is a proposed coordination contract, not an agreed or production-issued approval.
+
+## First executable stage: isolated runtime-check only
+
+Trusted OS (independently installed and pinned Python, loader, stdlib, dmsetup, readelf and launcher source) invokes the fixed tool with -I -S -B, no additional arguments, no ambient LD/PYTHON or other startup config before the trusted interpreter starts. No generic RPC or service entry point. The candidate reads root-owned no-follow external approval/manifest and pins the exact host-install verifier source by Git blob plus SHA256. The proposed canonical JSON approval at /etc/zog/receiver-runtime/approval.json (0600 root:root) has exactly:
+- schema: zog-issuer-receiver-launch-approval-v1
+- operation: runtime-check (all other operations rejected)
+- manifest_sha256: SHA256 of the existing canonical capsule manifest at /etc/zog/receiver-runtime/manifest.json
+- verifier_sha256: SHA256 of independently installed /usr/libexec/zog/verify_issuer_receiver_capsule.py
+- verity_root_hash: approved SHA256 root digest
+- verity_table_sha256: SHA256 of exact trusted dmsetup table stdout (including newline; binds local device IDs and geometry)
+- python_soabi: cpython-312-x86_64-linux-gnu
+
+Producer stages exact capsule at /run/zog/receiver-runtime/capsule, a strict read-only dm-verity-backed ext4/squashfs/erofs mount (CRYPT-VERITY UUID, readonly block device, no ignore-corruption options). No writable aliases or nested mounts. The launcher makes its own private mount and network namespace, checks mount ID/device/readonly status/table/root hash/status, runs the pinned verifier on the same capsule, inspects actual manifest ELF files using independently trusted readelf (ELF64 x86_64, in-capsule interpreter, unambiguous basename DT_NEEDED, no RPATH/RUNPATH or loader overrides in this first restricted format). Rechecks mount identity and uses the retained rootfs directory descriptor to chroot; drops all caps, sets no-new-privileges, disables core dumps, closes inherited extra descriptors, executes fixed Python -I -S -B -c bootstrap with clean environment. The bootstrap checks actual startup paths, Python version/SOABI and imports SSL, hashlib, requests, cryptography and the unchanged disabled receiver from the selected root, rejects foreign module file paths. No host Project/STATE/credential mounts, no Host network or credentials. The check is not an operation grant.
+
+## Remaining gates
+
+This is partial source implementation, not an approved production launcher. The first strict ELF pass rejects nonstandard RPATH/relative library layouts rather than inventing a resolution; it does not independently prove every dlopen or glibc search resolution. Native runtime probe, actual mapped library identity (including NSS/OpenSSL providers), verity mutation and mount-race negatives, real approved wheel/build/ELF closure, and trusted OS launcher/verifier installation remain necessary. Host-install must finalize outer approval selection, update/revocation serialization (trusted administrator/DM table mutation is outside private mount namespace), exact image geometry/backing mapping and bootstrap trust. Source tests mock native operations; no actual dm-verity mount/target execution claimed. Require separately reviewed operation/identity/admission contract and narrow live credential/receipt/Project/NSS mappings before implementing receive/cancel/recover dispatch; do not pass a caller admission dict or private key in argv/env, and do not toggle LIVE_NETWORK_ACTIVATION. Preserve #47's independently authorized disposable test. Native acceptance and production activation HOLD.
