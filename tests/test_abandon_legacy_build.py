@@ -21,6 +21,7 @@ def fixture(tmp_path, monkeypatch):
     # Exercise actual file/lock/barrier mechanics, but not real Host
     # identity, admission, systemd, or maintenance fencing.
     monkeypatch.setattr(v, "require_root", lambda: None)
+    monkeypatch.setattr(v, "host_machine_id", lambda: "c"*32)
     monkeypatch.setattr(v, "check_offline", lambda a: None)
     monkeypatch.setattr(v, "verify_no_writer", lambda *a: None)
     monkeypatch.setattr(v, "trusted_directory", lambda *a: None)
@@ -72,6 +73,8 @@ def fixture(tmp_path, monkeypatch):
         expected_sha256={key:v.digest(file.read_bytes()) for key,file in paths.items()},
         original_boot_id="old-boot", original_invocation_id="old-invocation",
         authorization_reference="disposable source test only",
+        host_machine_id="c"*32, project_identity=v.inode_identity(project),
+        store_identity=v.inode_identity(path.parent),
         quiesced_units=["root-control.service"], controller_sockets=["/run/zog/root-control.sock"])
     raw = lambda: json.dumps(approval).encode()
     return SimpleNamespace(backend=backend, paths=paths, path=path, approval=approval,
@@ -142,7 +145,7 @@ def test_interruption_recovers_exact_record(fixture, monkeypatch, boundary):
 
 @pytest.mark.parametrize("fault", ["changed", "known-outcome", "unfinished",
                                    "wrong-invocation", "v2", "other-job", "symlink",
-                                   "recovery-marker", "writer"])
+                                   "recovery-marker", "writer", "foreign-host", "wrong-store"])
 def test_refusal_preserves_evidence(fixture, monkeypatch, fault):
     f = fixture
     if fault in ("known-outcome", "unfinished", "v2"):
@@ -154,6 +157,10 @@ def test_refusal_preserves_evidence(fixture, monkeypatch, fault):
         f.approval["expected_sha256"]["job"]=v.digest(f.paths["job"].read_bytes())
     elif fault == "changed":
         f.paths["job"].write_text("{}")
+    elif fault == "foreign-host":
+        f.approval["host_machine_id"]="d"*32
+    elif fault == "wrong-store":
+        f.approval["store_identity"]["inode"] += 1
     elif fault == "wrong-invocation":
         f.approval["original_invocation_id"]="foreign"
     elif fault == "other-job":
