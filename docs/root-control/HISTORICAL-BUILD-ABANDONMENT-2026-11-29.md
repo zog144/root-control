@@ -90,3 +90,27 @@ No native command was run for this PR. Do not install or operate until
 box-control independent source review, exact CI and owner abandonment approval
 are available. Native maintenance fencing and actual record compatibility are
 Work gates. No general legacy mutation or permission bypass is introduced.
+
+
+## Independent review correction
+
+The protected abandonment receipt now uses schema zog-historical-build-abandonment-v2.
+It retains the four exact original file byte strings in bounded canonical base64,
+revalidates every snapshot against the independently approved SHA256 on each retry,
+and permits only those original bytes or the deterministic successor encoding of
+the selected box-control replace_json implementation. The untouched privileged
+job must remain byte-identical. Even semantically equivalent JSON rewrites HOLD.
+The previous draft v1 receipt is not accepted or automatically converted; no live
+operation was authorized at that revision.
+
+While holding the existing ProjectLock, reject final and pending sibling names
+of mutation-incomplete.json, session-recovery-pending.json, build-pruning.json
+and retention-incomplete.json, plus unexpected local or privileged record
+publication sidecars. Preserve all such evidence. Reject setgid replacement
+parents that would change the resulting record group. Validate historical
+request token shape, SHA256-derived job ID, runtime ID and original start
+binding. Historical-format fixture tests use the real companion Project
+validator and advisory lock; native systemd and custody remain Work gates.
+The independent global maintenance fence must survive interrupted sessions
+and reboot until terminal receipt and final readback; the tool's checks
+do not themselves fence unlisted services, timers or external writers.
