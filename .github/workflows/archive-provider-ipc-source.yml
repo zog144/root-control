@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/host-install
-          ref: cdbee7e5e9b572e55447f46da75acc9b4b66dc61
+          ref: 61357a5dac8467516a4acf1a55a52566b80fc292
           path: companions/host-install
           persist-credentials: false
       - name: Checkout exact selected archive consumer
@@ -43,7 +43,7 @@ jobs:
       - run: python -m pip install 'pytest>=8,<10' 'cryptography>=44,<49'
       - name: Exact host-install source pin and disabled IPC contract
         run: |
-          test "$(git -C companions/host-install rev-parse HEAD)" = cdbee7e5e9b572e55447f46da75acc9b4b66dc61
+          test "$(git -C companions/host-install rev-parse HEAD)" = 61357a5dac8467516a4acf1a55a52566b80fc292
           test "$(git -C companions/archive-mirror rev-parse HEAD)" = "aba2fd4986ccbe4b4a7bd943f2d957083d6af0c9"
           python -m pytest -q tests/test_archive_provider_ipc_source_handoff.py tests/test_archive_provider_native_attester.py
       - name: No native archive authority
