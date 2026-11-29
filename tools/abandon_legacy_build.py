@@ -113,7 +113,8 @@ def load_approval(raw):
     value = decode(raw)
     require(set(value) == {"schema", "operation", "project", "job_id", "resource_id",
         "expected_sha256", "original_boot_id", "original_invocation_id",
-        "authorization_reference", "quiesced_units", "controller_sockets"}
+        "authorization_reference", "quiesced_units", "controller_sockets",
+        "host_machine_id", "project_identity", "store_identity"}
         and value["schema"] == SCHEMA
         and value["operation"] == "abandon-unknown-retain-records",
         "invalid abandonment approval")
@@ -126,6 +127,13 @@ def load_approval(raw):
     require(all(type(value[k]) is str and value[k] for k in
                 ("original_boot_id", "original_invocation_id", "authorization_reference")),
             "missing original identity or authorization")
+    require(type(value["host_machine_id"]) is str and ID.fullmatch(value["host_machine_id"]),
+            "missing selected Host machine identity")
+    for key in ("project_identity", "store_identity"):
+        pair = value[key]
+        require(type(pair) is dict and set(pair) == {"device", "inode"}
+                and all(type(n) is int and n > 0 for n in pair.values()),
+                "invalid selected storage identity")
     p = Path(value["project"])
     require(p.is_absolute() and str(p) == value["project"] and p == p.resolve()
             and p != Path("/"), "Project is not the approved canonical path")
@@ -138,6 +146,15 @@ def load_approval(raw):
                     str(Path(n)) == n and ".." not in Path(n).parts
                     for n in value["controller_sockets"]), "missing controller socket fence")
     return value
+
+
+def host_machine_id():
+    return Path("/etc/machine-id").read_text().strip()
+
+
+def inode_identity(path):
+    info = path.lstat()
+    return {"device": info.st_dev, "inode": info.st_ino}
 
 
 def check_offline(approval):
@@ -276,6 +293,10 @@ def abandon(approval_raw, *, backend):
     jid, rid = approval["job_id"], approval["resource_id"]
     path = backend.resource_path(project.path, rid)
     trusted_directory(path, os.geteuid())
+    require(host_machine_id() == approval["host_machine_id"]
+            and inode_identity(project.path) == approval["project_identity"]
+            and inode_identity(path.parent) == approval["store_identity"],
+            "selected Host or Project/store identity differs")
     owner = (os.geteuid(), os.getegid())
     paths = {"job": project.state_dir / "build-job" / (jid + ".json"),
              "resource": project.state_dir / "build-resource" / (rid + ".json"),
@@ -285,6 +306,9 @@ def abandon(approval_raw, *, backend):
     with existing_project_lock(project.lock_file):
         project.require_state_allowed()
         project._validate_controller_state()
+        require(inode_identity(project.path) == approval["project_identity"]
+                and inode_identity(path.parent) == approval["store_identity"],
+                "selected storage changed")
         check_offline(approval)
         for name in ("mutation-incomplete.json", "session-recovery-pending.json",
                      "build-pruning.json"):
@@ -346,6 +370,7 @@ def abandon(approval_raw, *, backend):
         imported = path / "root"
         node = path / "permission-test-null"
         no_mounts(path)
+        require(reg != "ready" or not missing(imported), "ready import is unexpectedly missing")
         if not missing(imported):
             st = imported.lstat()
             require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid()
