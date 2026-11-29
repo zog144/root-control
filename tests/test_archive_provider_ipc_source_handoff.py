@@ -12,7 +12,7 @@ import pytest
 ROOT=Path(__file__).resolve().parents[1]
 CONTRACT=ROOT/"project/archive-provider-ipc-source-handoff-v1.json"
 HOST=ROOT/"companions/host-install/src/zog/host_install/archive_provider_ipc_contract.py"
-EXPECTED_HEAD="cdbee7e5e9b572e55447f46da75acc9b4b66dc61"
+EXPECTED_HEAD="61357a5dac8467516a4acf1a55a52566b80fc292"
 EXPECTED_HOST_IDENTIFY="59dbc181f54c6ac29ee5eb1f83b6f322fb73c037"
 EXPECTED_ARCHIVE="aba2fd4986ccbe4b4a7bd943f2d957083d6af0c9"
 
