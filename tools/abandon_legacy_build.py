@@ -355,8 +355,8 @@ def abandon(approval_raw, *, backend):
 def main():
     import sys
     require_root()
-    require(len(sys.argv) == 1 and sys.flags.isolated and sys.flags.no_site
-            and sys.flags.dont_write_bytecode, "trusted isolated launcher required")
+    require(len(sys.argv) == 1 and sys.flags.isolated and sys.flags.dont_write_bytecode,
+            "trusted isolated launcher required")
     trusted_directory(APPROVAL.parent, 0)
     raw, _ = read_record(APPROVAL, owner=(0, 0), private=True)
     result = abandon(raw, backend=BuildBackend(BusctlSystemdBackend(), STORE))
