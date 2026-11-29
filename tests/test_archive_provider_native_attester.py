@@ -1,5 +1,6 @@
 """Source-only tests with synthetic bytes and ephemeral attester key."""
 import base64
+import copy
 import hashlib
 import importlib.util
 import os
@@ -40,7 +41,9 @@ def fixture(tmp_path):
                   authority_revision=1, app_uid=os.geteuid(), app_gid=os.getegid(),
                   app_pid=os.getpid(), app_source_sha256="sha256:"+"c"*64,
                   boot_id=uid(), invocation_id=uid())
-    auth = {"authorization_id": uid(), "revision": 1, "credential_revision": 1,
+    auth = {**{k: selected[k] for k in (*v.IDENTITY_FIELDS, "credential_id",
+                                          "consumer", "purpose")},
+            "authorization_id": uid(), "revision": 1, "credential_revision": 1,
             "status": "approved"}
     transfer = {k: policy[k] for k in ("host_id", "registry_id", "scope_id",
                 "installation_id", "state_volume_id", "boot_id", "invocation_id",
@@ -154,3 +157,120 @@ def test_revocation_uses_current_authority_and_original_operation(fixture, monke
     args["owner_ledger"]["revoked"] = False
     with pytest.raises(v.WitnessHold):
         v.attest_revoked(fd, **args)
+
+
+def newer_approval(args):
+    result = {**args, "policy":dict(args["policy"], authority_revision=2),
+              "authorization":dict(args["authorization"], revision=2),
+              "owner_ledger":copy.deepcopy(args["owner_ledger"])}
+    result["owner_ledger"]["canonical"]["authorization_revision"] = 2
+    return result
+
+
+def test_newer_approval_observes_older_installation_without_retagging(fixture):
+    fd, put, original = fixture
+    args = newer_approval(original)
+    stem = original["selected"]["scope_id"]
+    def snapshot():
+        return {suffix: (os.stat(stem+suffix, dir_fd=fd).st_ino,
+                         v._read(fd, stem+suffix, args["policy"]["app_uid"],
+                                 args["policy"]["app_gid"], 65536))
+                for suffix in (".json", ".secret")}
+    before = snapshot()
+    original_transfer = copy.deepcopy(args["original_transfer"])
+    original_delivery = copy.deepcopy(args["verified_delivery"])
+    original_ledger = copy.deepcopy(args["owner_ledger"])
+    signed = v.attest_installed(fd, **args)
+    verify(signed, args["signing_key"])
+    assert signed["authority_revision"] == 2
+    assert signed["request_id"] == original_transfer["request_id"]
+    assert signed["delivery_id"] == original_transfer["delivery_id"]
+    assert args["original_transfer"] == original_transfer
+    assert args["verified_delivery"] == original_delivery
+    assert args["owner_ledger"] == original_ledger
+    assert snapshot() == before
+    assert v._json(before[".json"][1])["authorization_revision"] == 1
+
+
+@pytest.mark.parametrize("fault", ["foreign-binding", "foreign-credential", "foreign-auth",
+    "stale-ledger", "retagged-row", "retagged-delivery", "retagged-record",
+    "credential-advance", "authority-rollback", "revoked", "rotation", "wrong-bytes"])
+def test_newer_approval_refuses_inconsistent_historical_or_current_evidence(fixture, fault):
+    fd, put, original = fixture
+    args = newer_approval(original)
+    auth, ledger = args["authorization"], args["owner_ledger"]
+    if fault == "foreign-binding":
+        auth["host_fingerprint"] = "f"*64
+    elif fault == "foreign-credential":
+        auth["credential_id"] = "foreign"
+    elif fault == "foreign-auth":
+        auth["authorization_id"] = str(uuid.uuid4())
+        ledger["canonical"]["authorization_id"] = auth["authorization_id"]
+    elif fault == "stale-ledger":
+        ledger["canonical"]["authorization_revision"] = 1
+    elif fault == "retagged-row":
+        ledger["canonical"]["requests"][0]["authorization_revision"] = 2
+    elif fault == "retagged-delivery":
+        args["verified_delivery"] = dict(args["verified_delivery"], authorization_revision=2)
+    elif fault == "retagged-record":
+        record = dict(v._installed_record(args["selected"], auth, args["verified_delivery"]),
+                      installed_at=1)
+        put(".json", v._canonical(record))
+    elif fault == "credential-advance":
+        args["selected"] = dict(args["selected"], credential_revision=2)
+        args["policy"]["credential_revision"] = 2
+        auth["credential_revision"] = ledger["canonical"]["credential_revision"] = 2
+    elif fault == "authority-rollback":
+        args["policy"]["authority_revision"] = auth["revision"] = 0
+        ledger["canonical"]["authorization_revision"] = 0
+    elif fault == "revoked":
+        auth["status"] = ledger["canonical"]["authorization_status"] = "revoked"
+        ledger.update(phase="revoked", revoked=True)
+    elif fault == "rotation":
+        ledger["canonical"]["rotation_required"] = True
+    else:
+        put(".secret", b"wrong installed value")
+    with pytest.raises(v.WitnessHold):
+        v.attest_installed(fd, **args)
+
+
+@pytest.mark.parametrize("case", ["restart", "revocation", "newer-approval"])
+def test_selected_host_install_verifier_accepts_historical_observations(fixture, case):
+    fd, put, original = fixture
+    # Exact companion checkout is pinned in both source workflows.
+    spec = importlib.util.spec_from_file_location("host_archive_ipc",
+        ROOT/"companions/host-install/src/zog/host_install/archive_provider_protected_ipc.py")
+    host = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(host)
+    # Synthetic envelope projections model protected originals; this is not
+    # proof of canonical authority signatures or native custody.
+    evidence = host.capture_original_ack_evidence(policy=original["policy"],
+        transfer=original["original_transfer"], verified_authorization=original["authorization"],
+        verified_delivery=original["verified_delivery"],
+        signed_authorization={"authorization":original["authorization"]},
+        signed_delivery={"delivery":original["verified_delivery"]}, verified_at=1)
+    args = newer_approval(original) if case != "restart" else {
+        **original, "policy":dict(original["policy"]),
+        "owner_ledger":copy.deepcopy(original["owner_ledger"])}
+    args["policy"].update(boot_id=str(uuid.uuid4()), invocation_id=str(uuid.uuid4()))
+    authority = args["authorization"]
+    ledger = args["owner_ledger"]
+    if case == "revocation":
+        authority.update(status="revoked", revoked_at=2)
+        ledger.update(phase="revoked", revoked=True)
+        ledger["canonical"]["authorization_status"] = "revoked"
+        put(".revoked.json", v._canonical(v._revoked_record(args["selected"], authority)))
+        args.pop("authorization")
+        args.pop("verified_delivery")
+        ack = v.attest_revoked(fd, signed_revocation_verified=authority, **args)
+    else:
+        ack = v.attest_installed(fd, **args)
+    key = args["signing_key"].public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    assert host.verify_native_signed_ack(ack, policy=args["policy"],
+        transfer=args["original_transfer"], expected_kind=ack["kind"],
+        fresh_nonce=args["nonce"], minimum_sequence=args["sequence"],
+        attester_public_key=key, original_evidence=evidence,
+        current_authorization=authority, owner_ledger=ledger) == {
+            "status":"verified-"+ack["kind"]+"-observation-no-redelivery",
+            "sequence":args["sequence"]}
