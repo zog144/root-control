@@ -1,7 +1,7 @@
 {
   "schema": "zog-root-control-archive-provider-ipc-source-handoff-v1",
   "status": "DISABLED_SOURCE_REVIEW_ONLY",
-  "host_install_source_head": "cdbee7e5e9b572e55447f46da75acc9b4b66dc61",
+  "host_install_source_head": "61357a5dac8467516a4acf1a55a52566b80fc292",
   "host_identify_source_head": "59dbc181f54c6ac29ee5eb1f83b6f322fb73c037",
   "archive_mirror_source_head": "aba2fd4986ccbe4b4a7bd943f2d957083d6af0c9",
   "consumer": "archive-mirror",
