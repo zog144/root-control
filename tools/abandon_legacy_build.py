@@ -8,6 +8,7 @@ continuation. The terminal outcome remains unknown.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import base64
 import fcntl
 import hashlib
 import json
@@ -27,7 +28,12 @@ from zog.root_control.systemd import BusctlSystemdBackend
 APPROVAL = Path("/etc/zog/build-abandonment/approval.json")
 STORE = Path("/var/lib/zog/build-resources")
 SCHEMA = "zog-historical-build-abandonment-approval-v1"
-RECEIPT = "zog-historical-build-abandonment-v1"
+RECEIPT = "zog-historical-build-abandonment-v2"
+RECORD_LIMIT = 2 * 1024 * 1024
+RECEIPT_LIMIT = 16 * 1024 * 1024
+REQUEST_ID = re.compile(r"r1-[0-9a-f]+-[0-9a-f]{32}-[0-9a-f]{64}\Z")
+RECOVERY_MARKERS = ("mutation-incomplete.json", "session-recovery-pending.json",
+                    "build-pruning.json", "retention-incomplete.json")
 ID = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 ENV = {"PATH": "/usr/bin:/usr/sbin", "LANG": "C", "LC_ALL": "C"}
@@ -66,13 +72,13 @@ def decode(raw):
     return value
 
 
-def read_record(path, *, owner=None, private=False):
+def read_record(path, *, owner=None, private=False, limit=RECORD_LIMIT):
     """No-follow, regular, single-link, exact bounded snapshot."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                and 0 < info.st_size <= 2 * 1024 * 1024, "unsafe record")
+                and 0 < info.st_size <= limit, "unsafe record")
         if owner is not None:
             require((info.st_uid, info.st_gid) == owner, "record owner differs")
         if private:
@@ -250,6 +256,15 @@ def validate_original(records, approval):
             and r.get("state") == reg.get("state") == "ready"
             and "released_at" not in r,
             "unknown-outcome abandonment prerequisites differ")
+    request_id = j.get("request_id")
+    require(type(request_id) is str and REQUEST_ID.fullmatch(request_id)
+            and digest(request_id.encode("ascii"))[:32] == jid
+            and j.get("runtime_id") == "build-" + jid,
+            "historical request or runtime identity differs")
+    require(p.get("start_attempted") is True
+            and type(p.get("resolved_executable")) is str
+            and p["resolved_executable"] == j.get("resolved_executable"),
+            "historical start binding differs")
     prefix = "zog-" + Path(approval["project"]).name + "-build" + jid
     require(j.get("unit_name") == p.get("unit_name") == prefix + ".service"
             and j.get("slice_name") == p.get("slice_name") == prefix + ".slice",
@@ -264,6 +279,45 @@ def allowed_versions(original, released_at):
             "registration": (original["registration"],
                              dict(original["registration"], state="releasing"),
                              dict(original["registration"], state="released"))}
+
+
+def serialized(value):
+    # Exact encoding of the selected box-control durability.replace_json.
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def original_bytes(record, approval):
+    snapshots = record["original_bytes"]
+    require(type(snapshots) is dict and set(snapshots) == set(FILES),
+            "missing exact original snapshots")
+    result = {}
+    for key, encoded in snapshots.items():
+        require(type(encoded) is str and len(encoded) <= 4 * ((RECORD_LIMIT + 2) // 3),
+                "invalid original snapshot")
+        raw = base64.b64decode(encoded, validate=True)
+        require(0 < len(raw) <= RECORD_LIMIT
+                and base64.b64encode(raw).decode("ascii") == encoded
+                and digest(raw) == approval["expected_sha256"][key],
+                "original snapshot digest differs")
+        result[key] = raw
+    return result
+
+
+def require_clear_recovery(project):
+    # Under the original Project lock: even a pre-rename temporary or
+    # dangling symlink is evidence. Do not parse, clear or resume it.
+    for entry in project.state_dir.iterdir():
+        require(not any(entry.name == name or
+                        entry.name.startswith(name + ".")
+                        for name in RECOVERY_MARKERS),
+                "unresolved controller recovery marker or sidecar")
+
+
+def replacement_parent(path, owner):
+    info = path.parent.lstat()
+    require(stat.S_ISDIR(info.st_mode)
+            and (not info.st_mode & stat.S_ISGID or info.st_gid == owner[1]),
+            "replacement parent would change record group")
 
 
 def barrier(path):
@@ -310,9 +364,11 @@ def abandon(approval_raw, *, backend):
                 and inode_identity(path.parent) == approval["store_identity"],
                 "selected storage changed")
         check_offline(approval)
-        for name in ("mutation-incomplete.json", "session-recovery-pending.json",
-                     "build-pruning.json"):
-            require(missing(project.state_dir / name), "unresolved controller recovery marker")
+        require_clear_recovery(project)
+        for item in (*paths.values(), marker):
+            replacement_parent(item, owner)
+        require(all(entry.suffix == ".json" for entry in paths["resource"].parent.iterdir()),
+                "partial local resource evidence")
         require(missing(backend._forget_path(path)), "existing forget intent")
         require(all(p == marker for p in path.parent.iterdir()
                     if p.name.startswith(rid + ".")), "unexpected resource sidecar")
@@ -340,11 +396,13 @@ def abandon(approval_raw, *, backend):
             original = current
             validate_original(original, approval)
             record = {"schema": RECEIPT, "approval_sha256": digest(approval_raw),
-                      "original": original, "original_sha256": approval["expected_sha256"],
+                      "original_bytes": {k: base64.b64encode(raw[k]).decode("ascii")
+                                         for k in FILES},
+                      "original_sha256": approval["expected_sha256"],
                       "released_at": int(time.time()), "state": "intent"}
         else:
-            _, record = read_record(marker, owner=owner, private=True)
-            require(set(record) == {"schema", "approval_sha256", "original",
+            marker_raw, record = read_record(marker, owner=owner, private=True, limit=RECEIPT_LIMIT)
+            require(set(record) == {"schema", "approval_sha256", "original_bytes",
                     "original_sha256", "released_at", "state"}
                     and record["schema"] == RECEIPT
                     and record["approval_sha256"] == digest(approval_raw)
@@ -352,15 +410,18 @@ def abandon(approval_raw, *, backend):
                     and record["state"] in ("intent", "released")
                     and type(record["released_at"]) is int and record["released_at"] > 0,
                     "abandonment intent differs")
-            original = record["original"]
-            validate_original(original, approval)
+            require(marker_raw == serialized(record), "abandonment intent bytes differ")
+        approved_bytes = original_bytes(record, approval)
+        original = {k: decode(approved_bytes[k]) for k in FILES}
+        validate_original(original, approval)
         versions = allowed_versions(original, record["released_at"])
-        require(all(current[k] in versions[k] for k in FILES)
-                and digest(raw["privileged_job"]) == approval["expected_sha256"]["privileged_job"],
-                "retained record changed")
+        exact_versions = {k: (approved_bytes[k], *(serialized(v) for v in versions[k][1:]))
+                          for k in FILES}
+        require(all(raw[k] in exact_versions[k] for k in FILES),
+                "retained record bytes changed")
         # Require a consistent forward-only transition prefix.
-        j = current["job"] == versions["job"][1]
-        r = current["resource"] == versions["resource"][1]
+        j = raw["job"] == exact_versions["job"][1]
+        r = raw["resource"] == exact_versions["resource"][1]
         reg = current["registration"]["state"]
         require((reg == "ready" or j) and (not r or reg == "released")
                 and (record["state"] != "released" or (j and r and reg == "released")),
