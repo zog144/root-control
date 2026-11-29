@@ -153,7 +153,12 @@ def _owner_binding(ledger, selected, authorization):
             and canonical["authorization_status"] == authorization["status"])
 
 
-def _original_row(ledger, transfer):
+def _original_row(ledger, transfer, selected):
+    require(transfer["schema"] == "zog-archive-provider-fd-handoff-v1"
+            and transfer["action"] == "deliver"
+            and all(transfer[k] == selected[k] for k in
+                    ("host_id", "registry_id", "scope_id", "installation_id",
+                     "state_volume_id", "consumer", "purpose")))
     _uuid(transfer["request_id"])
     _uuid(transfer["delivery_id"])
     matches = [r for r in ledger["canonical"]["requests"]
@@ -190,11 +195,11 @@ def _ack(policy, transfer, kind, nonce, sequence, signing_key, independent_pin):
 
 
 def attest_installed(directory_fd, *, policy, selected, original_transfer,
-                     authorization, verified_delivery, original_bytes,
+                     authorization, verified_delivery,
                      owner_ledger, nonce, sequence, signing_key, independent_pin):
     """Source witness for actual private bytes after an independently verified delivery.
 
-    Native integration must obtain verified_delivery/original_bytes from the
+    Native integration must obtain verified_delivery from the
     original signed delivery and retained verified owner custody, not from the
     app or the untrusted transfer. authorization is independently verified
     current authority. selected is the canonical provider scope. owner_ledger
@@ -203,7 +208,7 @@ def attest_installed(directory_fd, *, policy, selected, original_transfer,
     """
     stem = _check_scope(policy, selected)
     _owner_binding(owner_ledger, selected, authorization)
-    _original_row(owner_ledger, original_transfer)
+    _original_row(owner_ledger, original_transfer, selected)
     require(authorization["status"] == "approved"
             and owner_ledger["phase"] in ("installing", "installed")
             and owner_ledger["revoked"] is False
@@ -215,7 +220,14 @@ def attest_installed(directory_fd, *, policy, selected, original_transfer,
             and verified_delivery["authorization_revision"] == authorization["revision"]
             and verified_delivery["credential_revision"] == selected["credential_revision"]
             and policy["authority_revision"] == authorization["revision"]
-            and type(original_bytes) is bytes and 0 < len(original_bytes) <= 65536)
+            and verified_delivery["credential_id"] == selected["credential_id"]
+            and verified_delivery["consumer"] == selected["consumer"]
+            and verified_delivery["purpose"] == selected["purpose"]
+            and verified_delivery["schema"] == "zog-credential-delivery-v1"
+            and verified_delivery["secret_format"] == "base64")
+    original_bytes = base64.b64decode(verified_delivery["secret"], validate=True)
+    require(0 < len(original_bytes) <= 65536 and
+            base64.b64encode(original_bytes).decode("ascii") == verified_delivery["secret"])
     uid, gid = policy["app_uid"], policy["app_gid"]
     _directory(directory_fd, uid, gid)
     for suffix in (".pending.json", ".revoked.json"):
@@ -251,7 +263,7 @@ def attest_revoked(directory_fd, *, policy, selected, original_transfer,
     stem = _check_scope(policy, selected)
     authorization = signed_revocation_verified
     _owner_binding(owner_ledger, selected, authorization)
-    _original_row(owner_ledger, original_transfer)
+    _original_row(owner_ledger, original_transfer, selected)
     require(authorization["status"] == "revoked"
             and owner_ledger["phase"] == "revoked" and owner_ledger["revoked"] is True
             and policy["authority_revision"] == authorization["revision"]
