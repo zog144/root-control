@@ -202,13 +202,29 @@ def attest_installed(directory_fd, *, policy, selected, original_transfer,
     Native integration must obtain verified_delivery from the
     original signed delivery and retained verified owner custody, not from the
     app or the untrusted transfer. authorization is independently verified
-    current authority. selected is the canonical provider scope. owner_ledger
+    current authority, including the full stable credential binding. Its
+    revision may advance only for the same credential; the original verified
+    delivery/row must never be rewritten or reconstructed. selected is the
+    canonical provider scope. owner_ledger
     is the actual guarded protected ledger, not a reconstructed dictionary.
     Sequence allocation and nonce persistence are separate native owner gates.
     """
     stem = _check_scope(policy, selected)
     _owner_binding(owner_ledger, selected, authorization)
-    _original_row(owner_ledger, original_transfer, selected)
+    original_row = _original_row(owner_ledger, original_transfer, selected)
+    original_revision = original_row["authorization_revision"]
+    # The current signed approval can advance without installing another
+    # credential. The historical verified delivery and app record stay bound
+    # to the original request row, while the ACK binds the current policy.
+    require(all(authorization.get(k) == selected[k] for k in
+                (*IDENTITY_FIELDS, "credential_id", "consumer", "purpose"))
+            and type(original_revision) is int and original_revision > 0
+            and type(authorization["revision"]) is int
+            and authorization["revision"] >= original_revision
+            and type(authorization["credential_revision"]) is int
+            and authorization["credential_revision"] ==
+                original_row["credential_revision"] == selected["credential_revision"]
+            and owner_ledger["canonical"].get("rotation_required", False) is False)
     require(authorization["status"] == "approved"
             and owner_ledger["phase"] in ("installing", "installed")
             and owner_ledger["revoked"] is False
@@ -217,7 +233,7 @@ def attest_installed(directory_fd, *, policy, selected, original_transfer,
             and verified_delivery["request_id"] == original_transfer["request_id"]
             and verified_delivery["delivery_id"] == original_transfer["delivery_id"]
             and verified_delivery["authorization_id"] == authorization["authorization_id"]
-            and verified_delivery["authorization_revision"] == authorization["revision"]
+            and verified_delivery["authorization_revision"] == original_revision
             and verified_delivery["credential_revision"] == selected["credential_revision"]
             and policy["authority_revision"] == authorization["revision"]
             and verified_delivery["credential_id"] == selected["credential_id"]
@@ -233,7 +249,9 @@ def attest_installed(directory_fd, *, policy, selected, original_transfer,
     for suffix in (".pending.json", ".revoked.json"):
         _absent(directory_fd, stem + suffix)
     record = _json(_read(directory_fd, stem + ".json", uid, gid, 16384))
-    expected = _installed_record(selected, authorization, verified_delivery)
+    original_authority = {"authorization_id": verified_delivery["authorization_id"],
+                          "revision": original_revision}
+    expected = _installed_record(selected, original_authority, verified_delivery)
     require(type(record.get("installed_at")) is int and record["installed_at"] > 0
             and {k: v for k, v in record.items() if k != "installed_at"} == expected)
     actual = _read(directory_fd, stem + ".secret", uid, gid, 65536)
