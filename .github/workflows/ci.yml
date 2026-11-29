@@ -36,7 +36,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: zog144/host-install
-          ref: cdbee7e5e9b572e55447f46da75acc9b4b66dc61
+          ref: 61357a5dac8467516a4acf1a55a52566b80fc292
           path: companions/host-install
           persist-credentials: false
       - name: Checkout exact selected archive consumer
@@ -60,7 +60,7 @@ jobs:
         run: |
           test "$(git -C companions/box-control rev-parse HEAD)" = "a3e939b7a22ef6277ae9712961ffbd5a18ccac39"
           test "$(git -C companions/zog rev-parse HEAD)" = "d47d86b363824c718d9c165124cb55bbed12e0f9"
-          test "$(git -C companions/host-install rev-parse HEAD)" = "cdbee7e5e9b572e55447f46da75acc9b4b66dc61"
+          test "$(git -C companions/host-install rev-parse HEAD)" = "61357a5dac8467516a4acf1a55a52566b80fc292"
           test "$(git -C companions/archive-mirror rev-parse HEAD)" = "aba2fd4986ccbe4b4a7bd943f2d957083d6af0c9"
           test -f companions/host-install/src/zog/host_install/archive_provider_ipc_contract.py
           test ! -e COPYRIGHT
