@@ -1,4 +1,5 @@
 """Source-only tests with synthetic bytes and ephemeral attester key."""
+import base64
 import hashlib
 import importlib.util
 import os
@@ -60,6 +61,10 @@ def fixture(tmp_path):
     owner = dict(phase="installing", revoked=False, canonical=canonical,
                  request_id=transfer["request_id"], delivery_id=transfer["delivery_id"])
     data = b"synthetic-disposable-value"
+    delivery.update(schema="zog-credential-delivery-v1",
+                    credential_id=selected["credential_id"],
+                    consumer=selected["consumer"], purpose=selected["purpose"],
+                    secret_format="base64", secret=base64.b64encode(data).decode("ascii"))
     record = dict(v._installed_record(selected, auth, delivery), installed_at=1)
     stem = selected["scope_id"]
     def put(name, value):
@@ -72,7 +77,7 @@ def fixture(tmp_path):
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         yield fd, put, dict(policy=policy, selected=selected, original_transfer=transfer,
-            authorization=auth, verified_delivery=delivery, original_bytes=data,
+            authorization=auth, verified_delivery=delivery,
             owner_ledger=owner, nonce=uid(), sequence=1, signing_key=key,
             independent_pin=hashlib.sha256(pub).hexdigest())
     finally:
@@ -93,7 +98,7 @@ def test_installation_readback_signs_exact_ack(fixture):
     assert ack["witness"] == {"status": "installed", "installed_bytes_verified": True}
     assert ack["request_id"] == args["original_transfer"]["request_id"]
     assert ack["delivery_id"] == args["original_transfer"]["delivery_id"]
-    assert args["original_bytes"] not in v._canonical(ack)
+    assert base64.b64decode(args["verified_delivery"]["secret"]) not in v._canonical(ack)
     assert v.LIVE_ACTIVATION is False
 
 
@@ -111,9 +116,9 @@ def test_no_signature_on_uncertain_evidence(fixture, fault, monkeypatch):
     elif fault == "owner":
         args["owner_ledger"]["phase"] = "claimed"
     elif fault == "mode":
-        put(".secret", args["original_bytes"]).chmod(0o644)
+        put(".secret", base64.b64decode(args["verified_delivery"]["secret"])).chmod(0o644)
     elif fault == "link":
-        path = put(".secret", args["original_bytes"])
+        path = put(".secret", base64.b64decode(args["verified_delivery"]["secret"]))
         path.unlink()
         path.symlink_to("missing")
     else:
@@ -127,8 +132,7 @@ def test_no_signature_on_uncertain_evidence(fixture, fault, monkeypatch):
 def test_revocation_uses_current_authority_and_original_operation(fixture, monkeypatch):
     fd, put, args = fixture
     auth = dict(args.pop("authorization"), status="revoked", revision=2, revoked_at=2)
-    args.pop("verified_delivery")
-    secret = args.pop("original_bytes")
+    secret = base64.b64decode(args.pop("verified_delivery")["secret"])
     args["policy"]["authority_revision"] = 2
     args["owner_ledger"].update(phase="revoked", revoked=True)
     args["owner_ledger"]["canonical"].update(authorization_status="revoked",
