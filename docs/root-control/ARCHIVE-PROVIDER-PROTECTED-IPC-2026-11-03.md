@@ -27,3 +27,28 @@ The separately callable source-only `tools/archive_provider_native_attester.py` 
 **Native integration still HOLD:** host-install and root-control must establish a protected attester supervisor, actual independently verified scope/authorization/delivery and original ledger custody (including recoverable signed delivery reference and original verification timestamp; the existing owner ledger is secret-free and does not itself retain the original signed envelope), existing owner and app named locks throughout readback and signature, actual process/socket/starttime/cgroup/STATE/backing identity, and durable attester nonce and sequence high-water. Provision an archive-specific Ed25519 key through an independent protected owner; never store the private key in git, the sender, or app. Publish only key ID, raw public key and independently approved fingerprint in protected approval and native handoff. Key must be independently pinned before signature acceptance. Source helpers trust these supervisor inputs; they do not themselves establish their native provenance or allocate durable sequence. No key pin, native supervisor, signed receipt integration or installable native tuple supplied yet.
 
 **Host-install verifier correction required:** `verify_native_signed_ack` in PR #23 omits direct comparisons of ACK host_id, registry_id and credential_revision to selected policy; add these checks. It also requires original transfer boot/InvocationID and authority/credential revisions to match the current policy even for revoked observations and reboot recovery. Preserve original transfer verbatim, independently validate historical tuple and original ledger binding, and verify current observation against separately selected current process and signed authority. A new authority revision is not a new delivery. A signed revoke after deny and tombstone must not require fabricating or replaying a delivery. Review whether v1 suffices or a versioned extension is necessary; no native use until the verifier can accept genuine observations and reject wrong destination/replay. No invented native witness, no redelivery, no live credential. Work #18 remains blocked on native installation and independent signer provisioning/approval; source CI cannot authorize this.
+
+
+## Task #59 — historical installation under a newer approved authority
+
+The source successor selects host-install PR #23 exact
+61357a5dac8467516a4acf1a55a52566b80fc292. An installed observation checks the
+current verified approval's full stable binding, credential and authorization
+identity, the current owner ledger and current policy revision. The current
+authority revision may advance, but only for the same credential revision and
+without a rotation requirement. The original transfer and original verified
+delivery remain bound to the original historical ledger row. Readback compares
+the installed metadata to that original revision, not the current revision.
+Only the ACK carries the current observation policy. No file or historical
+record is rewritten, no second FD is sent, and the source activation flag
+remains false.
+
+Source tests include exact selected host-install verifier interoperation for
+restart, revocation and newer approval (synthetic original envelope references
+and ephemeral signing key), plus negative tests for retagged history, stale
+ledger, changed credential, rollback, rotation, wrong binding and wrong bytes.
+Independent archive-mirror review of the actual pair remains required. Original
+envelope custody, original verification provenance, independent signer pin,
+guarded current authority, actual application and process custody, and durable
+challenge/sequence high-water remain native HOLD. This is not a native signer
+or receipt-promotion authorization.
