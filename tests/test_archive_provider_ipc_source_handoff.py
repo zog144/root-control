@@ -12,9 +12,9 @@ import pytest
 ROOT=Path(__file__).resolve().parents[1]
 CONTRACT=ROOT/"project/archive-provider-ipc-source-handoff-v1.json"
 HOST=ROOT/"companions/host-install/src/zog/host_install/archive_provider_ipc_contract.py"
-EXPECTED_HEAD="59a2e99c877c2687a01e69cd026d0966a2631afd"
+EXPECTED_HEAD="cdbee7e5e9b572e55447f46da75acc9b4b66dc61"
 EXPECTED_HOST_IDENTIFY="59dbc181f54c6ac29ee5eb1f83b6f322fb73c037"
-EXPECTED_ARCHIVE="9df811cf9315efec4312e6a16738a23149d286a2"
+EXPECTED_ARCHIVE="aba2fd4986ccbe4b4a7bd943f2d957083d6af0c9"
 
 def verify(candidate):
     if type(candidate) is not dict or set(candidate)!={
@@ -31,11 +31,11 @@ def verify(candidate):
         "host_identify_source_head":EXPECTED_HOST_IDENTIFY,
         "archive_mirror_source_head":EXPECTED_ARCHIVE,
         "consumer":"archive-mirror","purpose":"archive-mirror-upstream-fetch",
-        "transport":"AF_UNIX_SOCK_STREAM",
+        "transport":"AF_UNIX_SOCK_SEQPACKET",
         "socket_path":"/run/zog/archive-provider-credential.sock",
         "root_sender_uid":0,"archive_app_uid":None,"archive_app_gid":None,
         "ambiguous_outcome":"INSPECT_ONLY_NEVER_REDELIVER",
-        "source_consumer_adapter":"NOT_AUTHORED",
+        "source_consumer_adapter":"zog.archive_mirror.provider_fd_adapter.receive_verified_fd",
         "authentic_native_witness":None,"native_accepted":False,
         "activation_allowed":False,"issuer_cloudflare_reuse_allowed":False}
     if any(candidate[k]!=v for k,v in expected.items()):
@@ -60,7 +60,7 @@ def test_source_contract_only():
     assert verify(json.loads(CONTRACT.read_text()))=="DISABLED_SOURCE_HANDOFF_ONLY"
 
 @pytest.mark.parametrize("key,substitute",[
-    ("native_accepted",True),("activation_allowed",True),
+    ("native_accepted",True),("transport","AF_UNIX_SOCK_STREAM"),("activation_allowed",True),
     ("issuer_cloudflare_reuse_allowed",True),
     ("archive_app_uid",1000),("archive_app_gid",1000),
     ("root_sender_uid",1000),("purpose","issuer-cloudflare-dns01"),
@@ -91,3 +91,24 @@ def test_source_companion_not_production_selected():
     assert constants["LIVE_ACTIVATION"] is False
     assert {"validate_policy","peer_credentials","verify_secret_fd",
             "receive_single_fd","validate_application_ack"} <= funcs
+
+def test_exact_selected_sender_and_app_use_seqpacket():
+    sender=ROOT/"companions/host-install/src/zog/host_install/archive_provider_protected_ipc.py"
+    adapter=ROOT/"companions/archive-mirror/src/zog/archive_mirror/provider_fd_adapter.py"
+    def selected(path, function):
+        tree=ast.parse(path.read_text())
+        return next(node for node in tree.body if isinstance(node,ast.FunctionDef)
+                    and node.name==function)
+    for path,name in ((sender,"peer_from_kernel"),(adapter,"_kernel_sender")):
+        function=selected(path,name)
+        attrs={node.attr for node in ast.walk(function) if isinstance(node,ast.Attribute)}
+        assert {"AF_UNIX","SOCK_SEQPACKET","SO_PEERCRED"} <= attrs
+        assert "SOCK_STREAM" not in attrs
+    def transfer_keys(path,name):
+        tree=ast.parse(path.read_text())
+        value=next(node.value for node in tree.body if isinstance(node,ast.Assign)
+                   and any(isinstance(t,ast.Name) and t.id==name for t in node.targets))
+        return set(ast.literal_eval(value.args[0]))
+    assert transfer_keys(sender,"_TRANSFER_FIELDS")==transfer_keys(adapter,"_TRANSFER_KEYS")
+    assert "receive_verified_fd" in {n.name for n in ast.parse(adapter.read_text()).body
+                                     if isinstance(n,ast.FunctionDef)}
