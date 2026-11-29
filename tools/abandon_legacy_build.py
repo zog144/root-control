@@ -44,7 +44,8 @@ def require(condition, message):
 
 
 def require_root():
-    require(os.getuid() == os.geteuid() == 0, "offline root administrator required")
+    require(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 0,
+            "offline root administrator required")
 
 
 def digest(raw):
@@ -185,6 +186,29 @@ def no_mounts(path):
                 "release tree contains a mount")
 
 
+def verify_no_writer(backend, project, units):
+    for unit in units:
+        observed = backend.systemd.observe(project_root=project.path, unit_name=unit)
+        require(observed.get("exists") is False, "historical unit still present")
+    # An unloaded service alone is not evidence of an empty cgroup.
+    # Inspect exact surviving cgroup basenames in the actual Host hierarchy.
+    group_root = Path("/sys/fs/cgroup")
+    require((group_root / "cgroup.controllers").is_file(), "unverified cgroup v2 hierarchy")
+    def fail(exc):
+        raise exc
+    for directory, names, _ in os.walk(group_root, onerror=fail, followlinks=False):
+        for name in names:
+            if name in units:
+                group = Path(directory) / name
+                values = dict(line.split() for line in (group / "cgroup.events").read_text().splitlines())
+                require(values.get("populated") == "0", "historical cgroup still populated")
+    result = subprocess.run(["/usr/bin/systemctl", "list-jobs", "--no-legend", "--no-pager"],
+                            env=ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, timeout=15, check=True)
+    require(not any(any(field in units for field in line.split())
+                    for line in result.stdout.splitlines()), "historical unit job queued")
+
+
 def validate_original(records, approval):
     j, r, p, reg = (records[k] for k in FILES)
     jid, rid = approval["job_id"], approval["resource_id"]
@@ -247,6 +271,8 @@ def abandon(approval_raw, *, backend):
     check_offline(approval)
     project = Project(Path(approval["project"]))
     project.require_state_allowed()
+    trusted_directory(project.path, None)
+    project._validate_controller_state()
     jid, rid = approval["job_id"], approval["resource_id"]
     path = backend.resource_path(project.path, rid)
     trusted_directory(path, os.geteuid())
@@ -258,11 +284,16 @@ def abandon(approval_raw, *, backend):
     marker = path.with_name(rid + ".abandonment.json")
     with existing_project_lock(project.lock_file):
         project.require_state_allowed()
+        project._validate_controller_state()
         check_offline(approval)
         for name in ("mutation-incomplete.json", "session-recovery-pending.json",
                      "build-pruning.json"):
             require(missing(project.state_dir / name), "unresolved controller recovery marker")
         require(missing(backend._forget_path(path)), "existing forget intent")
+        require(all(p == marker for p in path.parent.iterdir()
+                    if p.name.startswith(rid + ".")), "unexpected resource sidecar")
+        require({p.name for p in path.iterdir()} <= {"registration.json", "jobs",
+                    "root", "permission-test-null"}, "unexpected resource entry")
         trusted_directory(paths["privileged_job"].parent, os.geteuid())
         # This intentionally supports exactly one related job, not broad
         # abandonment of a resource shared with other retained operations.
@@ -310,10 +341,8 @@ def abandon(approval_raw, *, backend):
         require((reg == "ready" or j) and (not r or reg == "released")
                 and (record["state"] != "released" or (j and r and reg == "released")),
                 "inconsistent abandonment progress")
-        for unit in (original["privileged_job"]["unit_name"],
-                     original["privileged_job"]["slice_name"]):
-            observed = backend.systemd.observe(project_root=project.path, unit_name=unit)
-            require(observed.get("exists") is False, "historical unit still present")
+        verify_no_writer(backend, project, (original["privileged_job"]["unit_name"],
+                                            original["privileged_job"]["slice_name"]))
         imported = path / "root"
         node = path / "permission-test-null"
         no_mounts(path)
