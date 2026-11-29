@@ -318,6 +318,36 @@ class BuildBackend:
                     with item.open('rb') as stream: os.fsync(stream.fileno())
             synchronize_directory(Path(current))
 
+    def _absent_resource_anchor(self, path):
+        """Prove no resource footprint; return nearest trusted existing parent.
+
+        Called on the serialized mutation lane for release/forget. Status is
+        only an observation. Only ENOENT counts as missing; never follow links.
+        The configured store's parent must be trusted if the store is missing.
+        No filesystem creation or cleanup is authorized by this proof.
+        """
+        anchor = self.directory.parent
+        for directory in (anchor, self.directory, path.parent):
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                if directory == self.directory.parent:
+                    raise SystemdBackendError('build store parent is unavailable')
+                return anchor
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022):
+                raise SystemdBackendError('untrusted build absence directory')
+            anchor = directory
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise SystemdBackendError('unrecorded privileged resource requires investigation')
+        if any(p.name.startswith(path.name + '.') for p in path.parent.iterdir()):
+            raise SystemdBackendError('unrecorded privileged resource sidecar requires investigation')
+        return anchor
+
     def registration_status(self, *, project_root, resource_id):
         """Atomic durable snapshot; safe on the independent inspection lane."""
         resource = self.resource_path(project_root, resource_id)
@@ -329,6 +359,7 @@ class BuildBackend:
         try:
             record = json.loads(path.read_text())
         except FileNotFoundError:
+            self._absent_resource_anchor(resource)
             return {'resource_id': resource_id, 'state': 'absent'}
         return record
 
@@ -749,10 +780,12 @@ class BuildBackend:
         path = self.resource_path(project_root, build_root_id)
         self._guard_forget(path)
         manifest = path/'registration.json'
-        if not manifest.exists():
-            if (path/'root').exists(): raise SystemdBackendError('unrecorded imported root requires investigation')
+        try:
+            record = json.loads(manifest.read_text())
+        except FileNotFoundError:
+            anchor = self._absent_resource_anchor(path)
+            synchronize_directory(anchor)
             return {'state': 'released'}
-        record = json.loads(manifest.read_text())
         assert_bound_registration(record, _peer)
         if record['state'] == 'released': return record
         for job in (path/'jobs').glob('*.json'):
@@ -775,10 +808,12 @@ class BuildBackend:
         marker = self._forget_path(path)
         record = self._forget_record(path)
         if record is None:
-            if not path.exists() and not path.is_symlink():
-                # Compatibility for resources forgotten before this protocol.
-                # Absence authorizes no deletion and creates no peer binding.
-                synchronize_directory(path.parent)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                # No deletion authority; acknowledge only proven absence.
+                # A Project area or even the store may never have existed.
+                synchronize_directory(self._absent_resource_anchor(path))
                 return
             if not stat.S_ISDIR(path.lstat().st_mode):
                 raise SystemdBackendError('invalid build resource directory')
