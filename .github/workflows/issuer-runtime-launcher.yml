@@ -59,7 +59,13 @@ jobs:
         run: |
           python -m pip install ./companions/host-identify 'pytest>=8,<10' 'dbus-next==0.2.3'
           PYTHONPATH=src:companions/box-control/box-control/src:companions/image-build/src python -m pytest -q tests/test_receiver_runtime_launcher.py tests/test_issuer_receiver_scope.py tests/test_issuer_credentials.py tests/test_issuer_https_receiver.py tests/test_issuer_station_transfer.py
+      - name: Exercise actual writable binds in disposable private mount namespace
+        run: |
+          sudo unshare --mount --propagation private env \
+            PYTHONPATH="$PWD/src:$PWD/companions/box-control/box-control/src:$PWD/companions/image-build/src" \
+            ZOG_TEST_RECEIVER_MOUNTS=1 "$(command -v python)" -m pytest -q \
+            tests/test_issuer_receiver_scope.py -k kernel_writable_mounts
       - name: State acceptance scope
         if: always()
         run: |
-          echo 'Synthetic parser and ordering tests only; no actual verity mount, native target exec, credential, or production activation.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Source and disposable private bind-mount tests only; no actual verity image, native target exec, live credential, or production activation.' >> "$GITHUB_STEP_SUMMARY"
