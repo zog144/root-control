@@ -34,6 +34,7 @@ def approved(project):
 def harness(tmp_path, monkeypatch):
     project = Project(tmp_path / "project")
     project.state_dir.mkdir(parents=True)
+    project.lock_file.touch(mode=0o600)
     root = tmp_path / "owner"
     root.mkdir()
     source = approved(project)
@@ -46,6 +47,10 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(credentials, "AUTH_ROOT", root)
     monkeypatch.setattr(credentials, "_require_root", lambda: None)
     monkeypatch.setattr(credentials, "_check_root_directory", lambda path: None)
+    monkeypatch.setattr(credentials, "_private_directory", lambda path: None)
+    _, _, _, lock = credentials._paths(project)
+    lock.parent.mkdir(parents=True, mode=0o700)
+    lock.touch(mode=0o600)
     monkeypatch.setattr(credentials, "_check_lock_info", lambda info: None)
     monkeypatch.setattr(credentials, "_authorization", lambda project, path: (dict(source), {
         "uid": os.getuid(), "gid": os.getgid(), "grant_id": source["grant_id"]
