@@ -564,7 +564,10 @@ def _sync(project, profile, authorization):
     _current_locked(project, profile, authorization)
     raw = _raw_state(project)
     op = _operation(project)
+    selected = scope.check_live(project, request_id=op["request"]["request_id"] if op else None)
     if op is None:
+        if selected["operation"] != "receive":
+            _deny()
         if raw is not None and raw["requests"]:
             _deny()
     else:
