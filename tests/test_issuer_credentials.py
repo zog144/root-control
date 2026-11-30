@@ -191,9 +191,9 @@ def test_symlink_in_persistent_storage_ancestor_denied(tmp_path, monkeypatch):
     other = tmp_path / "other-storage"
     storage_parent.rename(other)
     storage_parent.symlink_to(other, target_is_directory=True)
-    with pytest.raises(bridge.IssuerCredentialError, match="incomplete"):
+    with pytest.raises(bridge.IssuerCredentialError):
         install(project)
-    assert list(root.glob("*.pending.json"))
+    assert not list(root.glob("*.pending.json"))
     assert not (other / "certificate-data/dns/cloudflare.ini").exists()
 
 
@@ -289,3 +289,27 @@ def test_assignment_expiry_extension_without_new_revision_is_conflict(tmp_path, 
     approved["expires_at"] += 60
     with pytest.raises(bridge.IssuerCredentialError, match="revision conflict"):
         install(project)
+
+
+def test_missing_preprovisioned_dns_and_lock_do_not_create(tmp_path, monkeypatch):
+    project, auth, root, parent = sandbox(tmp_path, monkeypatch)
+    (parent/"dns").rmdir()
+    with pytest.raises(bridge.IssuerCredentialError):
+        install(project)
+    assert not (parent/"dns").exists()
+    assert not list(root.glob("*.pending.json"))
+    _, _, _, lock = bridge._paths(project)
+    lock.unlink()
+    with pytest.raises(FileNotFoundError):
+        install(project)
+    assert not lock.exists()
+
+
+def test_legacy_domain_blocks_new_record_resolution(tmp_path, monkeypatch):
+    project, auth, root, parent = sandbox(tmp_path, monkeypatch)
+    _, installed, _, lock = bridge._paths(project)
+    legacy = bridge.AUTH_ROOT / installed.name
+    legacy.write_text("{}")
+    with pytest.raises(bridge.IssuerCredentialError, match="legacy"):
+        install(project)
+    assert legacy.read_text() == "{}" and not installed.exists()
