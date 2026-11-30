@@ -153,3 +153,41 @@ def test_main_orders_custody_checks_before_exec(tmp_path, monkeypatch):
     with pytest.raises(v.Hold, match="mount changed"):
         v.main()
     assert "exec" not in events
+
+
+@pytest.mark.parametrize("schema", [v.CAPSULE_SCHEMA, v.CAPSULE_V2])
+def test_closed_report_matches_exact_manifest_and_counts(schema):
+    files = {"rootfs/usr/bin/python3.12": {"kind":"file","sha256":HASH},
+             "rootfs/opt/zog/receiver-site/package.py": {"kind":"file","sha256":HASH}}
+    manifest = dict(schema=schema, files=files, wheels=[{}])
+    report = dict(schema=schema, inventory_sha256=v.digest(v.canonical(files)),
+        interpreter_sha256=HASH, wheel_count=1, installed_member_count=1,
+        launch_python_flags=["-I","-S","-B"], allowed_import_paths=v.PATHS,
+        target_interpreter_executed=False, receiver_imported=False,
+        native_immutable_mount_verified=False, production_activation_authorized=False)
+    if schema == v.CAPSULE_V2:
+        manifest["relocation_receipt_sha256"]=v.RELOCATION_RECEIPT
+        report.update(relocation_policy=v.RELOCATION_POLICY,
+            relocation_receipt_sha256=v.RELOCATION_RECEIPT, noninstalled_member_count=1)
+    raw=v.canonical(manifest)
+    approved=dict(selected(),manifest_sha256=v.digest(raw))
+    report["manifest_sha256"]=v.digest(raw)
+    v.validate_report(report,raw,approved)
+    for change in ({"schema":"unknown"}, {"inventory_sha256":"f"*64},
+                   {"interpreter_sha256":"f"*64}, {"wheel_count":True},
+                   {"installed_member_count":2}, {"production_activation_authorized":True},
+                   {"unknown":False}, {"manifest_sha256":"f"*64}):
+        with pytest.raises(v.Hold):
+            v.validate_report(dict(report,**change),raw,approved)
+    if schema == v.CAPSULE_V2:
+        for change in ({"relocation_policy":"unknown"},
+                       {"relocation_receipt_sha256":"f"*64},
+                       {"noninstalled_member_count":True},
+                       {"noninstalled_member_count":2}, {"schema":v.CAPSULE_SCHEMA}):
+            with pytest.raises(v.Hold):
+                v.validate_report(dict(report,**change),raw,approved)
+        with pytest.raises(v.Hold):
+            v.validate_report({k:x for k,x in report.items() if k!="relocation_policy"},raw,approved)
+    else:
+        with pytest.raises(v.Hold):
+            v.validate_report(dict(report,noninstalled_member_count=1),raw,approved)
