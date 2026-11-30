@@ -44,7 +44,11 @@ def root_regular(path, *, mode=0o600, max_bytes=8192):
                     or info.st_nlink != 1 or info.st_size > max_bytes):
                 deny()
             raw = os.read(fd, max_bytes + 1)
-            if len(raw) != info.st_size or len(raw) > max_bytes:
+            fields = lambda st: (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                                 st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if (len(raw) != info.st_size or len(raw) > max_bytes
+                    or fields(info) != fields(os.fstat(fd))
+                    or fields(info) != fields(path.lstat())):
                 deny()
             return raw
         finally:
