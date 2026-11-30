@@ -19,11 +19,14 @@ APPROVAL = Path("/etc/zog/receiver-runtime/approval.json")
 MANIFEST = Path("/etc/zog/receiver-runtime/manifest.json")
 CAPSULE = Path("/run/zog/receiver-runtime/capsule")
 VERIFIER = Path("/usr/libexec/zog/verify_issuer_receiver_capsule.py")
-VERIFIER_BLOB = "38bf5b469f750b3fc98fb2667a6b462bc1967ab8"
+VERIFIER_BLOB = "a93ee349d10a7028bc9c34a4f76479e1e1864d65"
 DMSETUP = "/usr/sbin/dmsetup"
 READELF = "/usr/bin/readelf"
 SCHEMA = "zog-issuer-receiver-launch-approval-v1"
 CAPSULE_SCHEMA = "zog-issuer-receiver-preimport-capsule-v1"
+CAPSULE_V2 = "zog-issuer-receiver-preimport-capsule-v2"
+RELOCATION_POLICY = "zog.receiver-wheel.data-relocation.jmespath-1.1.0.v1"
+RELOCATION_RECEIPT = "01abf9e9873652e98b4a046d6954cccf37415103d5c96a840f1275d52d1d47ad"
 PYTHON = "/usr/bin/python3.12"
 PATHS = ["/usr/lib/python3.12", "/usr/lib/python3.12/lib-dynload",
          "/opt/zog/receiver-site"]
@@ -214,14 +217,48 @@ def verifier(raw, approved, manifest):
     namespace = {"__name__": "_pinned_capsule_verifier", "__file__": str(VERIFIER)}
     exec(compile(raw, str(VERIFIER), "exec"), namespace)
     report = namespace["verify"](str(CAPSULE), manifest, approved["manifest_sha256"])
-    require(report["schema"] == CAPSULE_SCHEMA and
-            report["manifest_sha256"] == approved["manifest_sha256"] and
-            report["launch_python_flags"] == ["-I", "-S", "-B"] and
-            report["allowed_import_paths"] == PATHS and
-            all(report[k] is False for k in ("target_interpreter_executed",
+    validate_report(report, manifest, approved)
+    return report
+
+
+def validate_report(report, manifest, approved):
+    """Select the explicit manifest/report pair, never infer v2 from extra fields."""
+    value = json.loads(manifest, object_pairs_hook=unique)
+    schema = value["schema"]
+    require(schema in (CAPSULE_SCHEMA, CAPSULE_V2), "unsupported capsule schema")
+    extra = {"relocation_policy", "relocation_receipt_sha256", "noninstalled_member_count"}
+    fields = {"schema", "manifest_sha256", "inventory_sha256", "wheel_count",
+              "installed_member_count", "interpreter_sha256", "launch_python_flags",
+              "allowed_import_paths", "target_interpreter_executed", "receiver_imported",
+              "native_immutable_mount_verified", "production_activation_authorized"}
+    require(type(report) is dict and set(report) ==
+            (fields | extra if schema == CAPSULE_V2 else fields)
+            and report["schema"] == schema
+            and digest(manifest) == report["manifest_sha256"] == approved["manifest_sha256"]
+            and report["inventory_sha256"] == digest(canonical(value["files"]))
+            and report["interpreter_sha256"] ==
+                value["files"]["rootfs" + PYTHON]["sha256"]
+            and type(report["wheel_count"]) is int
+            and report["wheel_count"] == len(value["wheels"]) > 0
+            and type(report["installed_member_count"]) is int
+            and report["installed_member_count"] == sum(
+                p.startswith("rootfs/opt/zog/receiver-site/") and row["kind"] == "file"
+                for p, row in value["files"].items())
+            and report["installed_member_count"] > 0
+            and report["launch_python_flags"] == ["-I", "-S", "-B"]
+            and report["allowed_import_paths"] == PATHS
+            and all(report[k] is False for k in ("target_interpreter_executed",
                 "receiver_imported", "native_immutable_mount_verified",
                 "production_activation_authorized")), "unexpected verifier result")
-    return report
+    if schema == CAPSULE_V2:
+        require(value.get("relocation_receipt_sha256") == RELOCATION_RECEIPT
+                == report["relocation_receipt_sha256"]
+                and report["relocation_policy"] == RELOCATION_POLICY
+                and type(report["noninstalled_member_count"]) is int
+                and report["noninstalled_member_count"] == 1,
+                "unexpected v2 relocation result")
+    else:
+        require("relocation_receipt_sha256" not in value, "v1 relocation is not supported")
 
 
 def elf_dependencies(output):
