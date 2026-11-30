@@ -113,3 +113,78 @@ preserves uncertain/terminal-unacknowledged evidence without extra install.
 Canonical interop 46454300272 passed 4+26 tests per version. These are
 not real verity image, installed runtime, live Host, credential or migration
 acceptance. LIVE_NETWORK_ACTIVATION and PRODUCTION_ACTIVATION remain false.
+
+
+## #54/#55 — explicit verifier v2 and committed migration supervisor
+
+Selected host-install #54 ddd17508c47fa69e03d6a7a5c17e748a170c81e3,
+verifier Git blob a93ee349d10a7028bc9c34a4f76479e1e1864d65. The seven-field
+outer approval remains unchanged: independently approved manifest SHA selects
+capsule v1 or v2. The pinned verifier runs in trusted OS Python before target
+import. The launcher requires exactly the corresponding report fields,
+manifest SHA, canonical inventory SHA, interpreter SHA, wheel/member counts,
+startup flags and import paths, and all four execution/activation claims false.
+V2 additionally requires policy zog.receiver-wheel.data-relocation.jmespath-1.1.0.v1,
+receipt SHA 01abf9e9873652e98b4a046d6954cccf37415103d5c96a840f1275d52d1d47ad,
+and integer noninstalled_member_count=1; v1 rejects relocation fields.
+Unknown/mismatched reports HOLD. This verifier remains for the original
+7cea0733 receiver, not the successor; release-build authenticates the entire
+25-wheel artifact and independently resolved/build-record-backed successor
+closure, with a separately reviewed verifier pin when source changes.
+Diagnostic source acceptance is not actual production capsule approval.
+
+Reviewed host-install #60 bf046beb2060d2dcdc88170f119172f3c9d0c7bf.
+Migration's exact plan, same-device original inode renames, precommit rollback,
+lock order and immutable epoch design are accepted in principle. Independent
+review requests a durability correction: reestablish parent directory fsync
+on resumed existing destination directory publication before committed epoch,
+and reject rollback-intent even with a committed epoch. See review 6119468998.
+The native migration selection remains HOLD.
+
+New host-side supervisor pre-dispatch gate (source only, not a dispatch
+entrypoint) proposes a protected independently issued canonical JSON binding:
+ /etc/zog/receiver-runtime/migrations/K.json, root:root 0600, with exact
+fields schema=zog-issuer-receiver-migration-binding-v1, plan (exact canonical
+installer plan object), plan_sha256 (independently approved plan digest),
+journal_identity (dev, ino, uid, gid, mode). Proposed fixed retained journal
+path /state/host-install/issuer-record-migrations/K, root:root 0700, outside
+live receiver views; host-install must confirm the actual same-device durable
+backing and path or review a different versioned binding. No user-controlled
+journal path. For a non-resident Host, this path must be proved persistent
+on the selected backing, not assumed. The binding is owner authorization
+evidence, not a receiver-generated assertion or a launch grant.
+
+verify_committed_migration compares the exact protected binding and installer
+intent.json/epoch.json/destinations.json against the approved plan and live
+authority/journal, destination and original provision/receiver/Project lock
+identities. Refuses missing/uncommitted/rollback/conflicting legacy record
+domain, replaced locks or different Host/install/STATE/Project. It does not
+rerun the historical migration or freeze old mutable receipt/ledger bytes
+after legitimate successor operations. Current record validation remains
+the receiver's responsibility. The public apply_writable_mounts wrapper
+reads the selected protected operation/runtime approval and calls the epoch
+gate before and after the actual low-level overlays. Runtime-check still
+does not mount operation data. The private mount primitive is tested
+independently; production must never call it as an admission bypass.
+
+authority_writer_guard acquires original migrated provision locks for a
+trusted independently selected COMPLETE affected Project set, sorted and
+nonblocking, rechecks the committed migration before/after guarded local
+authority publication. Do not acquire receiver/Project locks or perform
+network calls inside this writer guard. Existing root-control projection
+publication already uses Project/provision locks; external shared authority,
+policy, grant and revocation publishers must adopt the same inode protocol
+and coordinated complete set before native activation. This helper does not
+install a publisher or prove all external writers participate; persistent
+native fence and independently selected owner/admission remain mandatory.
+
+Dedicated CI pins both host-install revisions and original receiver checkout,
+uses actual pinned upstream jmespath with synthetic remaining wheels, invokes
+the pinned verifier through the launcher for both report schemas, consumes
+host-install's real disposable same-inode migration fixture, exercises
+pre/post gate and wrong-epoch/legacy/lock/binding refusals, signed replacement
+and revocation under original provision-lock contention, and separately
+runs the existing receiver and kernel private bind tests. This is source
+and disposable evidence only, not actual native issuer migration, signer,
+live publisher installation, real verity runtime or production execution.
+Activation flags remain false.
