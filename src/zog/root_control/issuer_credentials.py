@@ -28,6 +28,7 @@ from zog.box_control.operations import OperationStore
 from zog.box_control.requests import ApplicationRequestStore
 from zog.box_control.model import ApplicationRuntimeState
 from .identities import verify
+from . import issuer_receiver_scope as scope
 
 AUTH_ROOT = Path("/etc/zog/issuer-credentials")
 SCHEMA = "zog-issuer-cloudflare-credential-v1"
@@ -175,10 +176,12 @@ def _existing_lock(path, *, private=True, timeout=None):
                 if timeout is not None and time.monotonic() - start >= timeout:
                     raise IssuerCredentialError("issuer lock is busy") from None
                 time.sleep(0.02)
+        scope.verify_active_lock(path, info)
         named = path.lstat()
         if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
             raise IssuerCredentialError("issuer lock identity changed")
         yield
+        scope.verify_active_lock(path, os.fstat(fd))
         named = path.lstat()
         if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
             raise IssuerCredentialError("issuer lock identity changed")
