@@ -512,7 +512,7 @@ def test_running_receiver_observes_atomic_signed_authority_change(recovery, monk
                 or (boundary=="ack-return" and expected_status==204)):
             changed = dict(a, revision=a["revision"]+1)
             if change=="revoke":
-                changed["status"]="revoked"
+                changed.update(status="revoked", revoked_at=int(time.time()))
             temporary=path.with_suffix(".pending")
             temporary.write_bytes(cd.canonical(cd.sign_authorization(changed,ca)))
             os.replace(temporary,path)
