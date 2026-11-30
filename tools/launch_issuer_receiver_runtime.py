@@ -299,6 +299,101 @@ def private_namespaces():
             == 0, "cannot establish private mount propagation")
 
 
+def _fd_mount(fd, rows):
+    info = Path("/proc/self/fdinfo/" + str(fd)).read_text()
+    ids = re.findall(r"^mnt_id:\s+([0-9]+)$", info, re.M)
+    require(len(ids) == 1, "operation mount identity unavailable")
+    matches = [row for row in rows if row["id"] == int(ids[0])]
+    require(len(matches) == 1, "operation mount missing")
+    return matches[0]
+
+
+def _bind_writable(sourcefd, targetfd, target):
+    """Nonrecursive bind of one existing inode in the private namespace."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    ms_bind, ms_remount = 4096, 32
+    flags = 2 | 4 | 8  # nosuid,nodev,noexec; no readonly
+    src = os.fsencode("/proc/self/fd/" + str(sourcefd))
+    dst = os.fsencode("/proc/self/fd/" + str(targetfd))
+    require(libc.mount(src, dst, None, ctypes.c_ulong(ms_bind), None) == 0,
+            "cannot bind selected operation data")
+    require(libc.mount(None, os.fsencode(target), None,
+                       ctypes.c_ulong(ms_bind | ms_remount | flags), None) == 0,
+            "cannot restrict selected writable operation data")
+
+
+def apply_writable_mounts(rootfd, selection, scope):
+    """Overlay only the selected writable inodes onto live readonly data views.
+
+    Future trusted operation supervisor calls this after immutable verification
+    and independently admitted, private readonly data views. The scope module
+    must be an independently installed/pinned trusted OS copy, not code loaded
+    from an unverified candidate. Failure terminates the private namespace.
+    This is not invoked by runtime-check and cannot grant native execution.
+    """
+    require(os.geteuid() == 0 and selection["operation"] in scope.KINDS,
+            "unapproved writable operation")
+    root = CAPSULE / "rootfs"
+    require(os.readlink("/proc/self/fd/" + str(rootfd)) == str(root),
+            "operation root descriptor differs")
+    rootst = os.fstat(rootfd)
+    require((rootst.st_dev, rootst.st_ino) ==
+            (root.stat().st_dev, root.stat().st_ino), "operation root changed")
+    def rows():
+        return mountinfo(Path("/proc/self/mountinfo").read_text())
+    def below(path, parent):
+        return Path(path).is_relative_to(parent)
+    def private_readonly_views():
+        for row in rows():
+            if below(row["path"], root):
+                require(not row["propagation"] and "ro" in row["options"],
+                        "unexpected writable or propagated operation view")
+    private_readonly_views()
+    selected = scope.writable_paths(selection)
+    targets = {str(root / path.relative_to("/")) for _, path in selected}
+    require(len(targets) == len(selected), "duplicate writable target")
+    # Establish every source and existing readonly target before the first bind.
+    # Other readonly views are independently selected by the installer; this
+    # stage never creates them and never binds broad parent trees.
+    handles = []
+    try:
+        for key, source in selected:
+            target = root / source.relative_to("/")
+            directory = key in ("records", "receipts", "dns")
+            src = scope.open_path(source, directory=directory)
+            handles.append(src)
+            dst = scope.open_path(target, directory=directory)
+            handles.append(dst)
+            scope.verify_inode(selection, key, os.fstat(src))
+            scope.verify_inode(selection, key, os.fstat(dst))
+            current = rows()
+            require("ro" in _fd_mount(dst, current)["options"] and
+                    "rw" in _fd_mount(src, current)["options"] and
+                    not any((below(m["path"], source) and m["path"] != str(source))
+                            or (below(m["path"], target) and m["path"] != str(target))
+                            for m in current), "unsafe selected bind ancestry")
+        for index, (key, source) in enumerate(selected):
+            target = root / source.relative_to("/")
+            _bind_writable(handles[2*index], handles[2*index+1], target)
+            fd = scope.open_path(target, directory=key in ("records","receipts","dns"))
+            try:
+                scope.verify_inode(selection, key, os.fstat(fd))
+                mounted = _fd_mount(fd, rows())
+                require(mounted["path"] == str(target) and
+                        {"rw","nosuid","nodev","noexec"} <= mounted["options"]
+                        and not mounted["propagation"], "writable mount differs")
+            finally:
+                os.close(fd)
+        writable = [m["path"] for m in rows() if below(m["path"], root)
+                    and "rw" in m["options"]]
+        require(len(writable) == len(targets) and set(writable) == targets,
+                "unexpected writable mount in receiver namespace")
+        return tuple(sorted(targets))
+    finally:
+        for fd in handles:
+            os.close(fd)
+
+
 def restrict_and_exec(rootfd):
     # Trusted OS libc is loaded before chroot. No target ctypes/library
     # resolution occurs while mount/chroot administration is still available.
