@@ -72,7 +72,8 @@ def parse(raw, runtime_raw):
     require(project.is_absolute() and project != Path("/")
             and str(project) == value["project"] and ".." not in project.parts
             # Prevent selecting an ancestor of the runtime or authority trees.
-            and project.parts[1] in ("root", "home", "state", "srv", "var")
+            and project.parts[1] not in ("usr", "lib", "lib64", "etc", "proc",
+                                        "sys", "dev", "run", "bin", "sbin", "boot", "opt")
             and len(project.parts) >= 3
             and not project.is_relative_to(Path("/state/host-install"))
             and not project.is_relative_to(Path("/var/lib/zog"))
@@ -100,7 +101,8 @@ def parse(raw, runtime_raw):
     return value
 
 
-def paths(value, *, authority_root=AUTH_ROOT):
+def paths(value, *, authority_root=None):
+    authority_root = AUTH_ROOT if authority_root is None else authority_root
     p = Path(value["project"])
     k = digest(str(p).encode())
     records = authority_root / "records" / k
@@ -142,6 +144,23 @@ def verify_inode(value, key, st):
                     and stat.S_IMODE(st.st_mode) == 0o600)
         else:
             require(not st.st_mode & 0o022)
+
+
+def open_path(path, *, directory):
+    """Open selected existing path without following any ancestor symlink."""
+    path = Path(path)
+    require(path.is_absolute() and ".." not in path.parts)
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for name in path.parts[1:-1]:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                            os.O_CLOEXEC, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        return os.open(path.name, flags | (os.O_DIRECTORY if directory else 0), dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def read_protected(path, limit=65536):
@@ -204,7 +223,11 @@ def check_live(project, *, profile=None, authorization=None, grant=None, request
             and read_protected(selection_path(project.path)) == raw
             and read_protected(RUNTIME / "approval.json") == runtime_raw)
     for key, path in paths(value).items():
-        verify_inode(value, key, path.lstat())
+        fd = open_path(path, directory=key in ("project", "records", "receipts", "dns"))
+        try:
+            verify_inode(value, key, os.fstat(fd))
+        finally:
+            os.close(fd)
     if profile is not None:
         require(digest(canonical(profile)) == value["profile_sha256"]
                 and all(profile[k] == value[k] for k in
