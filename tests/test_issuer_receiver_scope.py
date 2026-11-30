@@ -153,7 +153,7 @@ def test_kernel_writable_mounts_and_live_readonly_authority(tmp_path,monkeypatch
     bind_ro(p["project"],root/p["project"].relative_to("/"))
     fd=os.open(root,os.O_RDONLY|os.O_DIRECTORY)
     try:
-        targets=launcher.apply_writable_mounts(fd,a,s)
+        targets=launcher._apply_writable_mounts(fd,a,s)
         assert set(targets)=={str(root/path.relative_to("/")) for _,path in s.writable_paths(a)}
         for k in ("records","receipts","dns"):
             target=root/p[k].relative_to("/")/"probe"
