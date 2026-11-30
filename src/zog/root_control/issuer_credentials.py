@@ -83,12 +83,16 @@ def _read_protected(path, *, missing_ok=False):
     try:
         info = os.fstat(fd)
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-                or info.st_mode & 0o077 or info.st_nlink != 1
+                or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1
                 or info.st_size > 16384):
             raise IssuerCredentialError("protected issuer authorization is unsafe")
         raw = os.read(fd, 16385)
-        if len(raw) > 16384:
-            raise IssuerCredentialError("protected issuer authorization exceeds bound")
+        named = path.lstat()
+        fields = lambda st: (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+                             st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if (len(raw) > 16384 or len(raw) != info.st_size
+                or fields(info) != fields(os.fstat(fd)) or fields(info) != fields(named)):
+            raise IssuerCredentialError("protected issuer authorization changed during read")
         return json.loads(raw)
     except (ValueError, UnicodeError) as exc:
         raise IssuerCredentialError("protected issuer authorization is invalid") from exc
@@ -506,8 +510,11 @@ def install_from_fd(project_root, token_fd, *, expected_authorization_id=None,
         # The approval file is a root-owner installed durable authority, not
         # an attacker-selected destination or a station web credential export.
         # Check pre-provisioned DNS directory before publishing any intent.
-        dfd = _opened_destination(project, approved, grant, create_dns=False)
-        os.close(dfd)
+        try:
+            dfd = _opened_destination(project, approved, grant, create_dns=False)
+            os.close(dfd)
+        except OSError:
+            raise IssuerCredentialError("selected issuer DNS storage unavailable") from None
         _atomic_json(pending_path.parent, pending_path.name, _receipt(approved, status="blocked"))
         try:
             dfd = _opened_destination(project, approved, grant, create_dns=False)
