@@ -4,7 +4,9 @@ Run with trusted OS Python -I -S -B, not the candidate interpreter.
 Only the isolated runtime-check operation is currently enabled. No credential
 operation or activation grant is manufactured by this program.
 """
+from contextlib import contextmanager, ExitStack
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +21,10 @@ APPROVAL = Path("/etc/zog/receiver-runtime/approval.json")
 MANIFEST = Path("/etc/zog/receiver-runtime/manifest.json")
 CAPSULE = Path("/run/zog/receiver-runtime/capsule")
 VERIFIER = Path("/usr/libexec/zog/verify_issuer_receiver_capsule.py")
+MIGRATION_BINDINGS = Path("/etc/zog/receiver-runtime/migrations")
+MIGRATION_JOURNALS = Path("/state/host-install/issuer-record-migrations")
+MIGRATION_KIND = "zog-issuer-record-migration-v1"
+MIGRATION_BINDING_SCHEMA = "zog-issuer-receiver-migration-binding-v1"
 VERIFIER_BLOB = "a93ee349d10a7028bc9c34a4f76479e1e1864d65"
 DMSETUP = "/usr/sbin/dmsetup"
 READELF = "/usr/bin/readelf"
@@ -359,7 +365,176 @@ def _bind_writable(sourcefd, targetfd, target):
             "cannot restrict selected writable operation data")
 
 
+def _absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise Hold("conflicting legacy or rollback migration evidence")
+
+
+def _identity(path, scope, *, directory):
+    fd = scope.open_path(path, directory=directory)
+    try:
+        st = os.fstat(fd)
+        require(stat.S_ISDIR(st.st_mode) if directory else
+                stat.S_ISREG(st.st_mode) and st.st_nlink == 1,
+                "migration identity type differs")
+        return scope.inode_identity(st)
+    finally:
+        os.close(fd)
+
+
+def _migration_paths(project, scope):
+    p = Path(project)
+    require(p.is_absolute() and p != Path("/") and ".." not in p.parts,
+            "invalid selected migration Project")
+    k = digest(str(p).encode())
+    a = scope.AUTH_ROOT
+    return k, {"authority": a, "records": a / "records" / k,
+               "receipts": a / "https-receipts" / k,
+               "provision_lock": a / "records" / k / (k + ".lock"),
+               "receiver_lock": a / "https-receipts" / k / (k + ".operation.json.lock"),
+               "project_lock": p / "state/box-control.lock"}
+
+
+def verify_committed_migration(project, scope, *, selection=None):
+    """Read independently selected committed migration, not a launch grant.
+
+    The protected binding is installed by the trusted owner, not the
+    candidate or its operation request. Historical ledger/receipt bytes
+    may advance after commitment; only the original locks and stable
+    destination/backing identities remain pinned here. Current protocol
+    validation and persistent native consumer/writer fences are separate.
+    """
+    k, paths = _migration_paths(project, scope)
+    binding_path = MIGRATION_BINDINGS / (k + ".json")
+    raw = read_protected(binding_path, 65536, private=True)
+    binding = json.loads(raw, object_pairs_hook=unique)
+    require(type(binding) is dict and canonical(binding) == raw and set(binding) ==
+            {"schema", "plan", "plan_sha256", "journal_identity"}
+            and binding["schema"] == MIGRATION_BINDING_SCHEMA,
+            "invalid migration owner binding")
+    plan = binding["plan"]
+    require(type(plan) is dict and set(plan) == {"schema", "kind", "migration_id",
+            "host_id", "installation_id", "state_volume_id", "project", "authority",
+            "project_lock", "entries"}
+            and type(plan["schema"]) is int and plan["schema"] == 1
+            and plan["kind"] == MIGRATION_KIND and plan["project"] == str(project)
+            and digest(canonical(plan)) == binding["plan_sha256"],
+            "selected migration plan differs")
+    entries = plan["entries"]
+    require(type(entries) is dict and set(entries) ==
+            {"provision_lock", "receiver_lock", "installed", "ledger", "operation"},
+            "selected migration plan entries differ")
+    journal = MIGRATION_JOURNALS / k
+    j = _identity(journal, scope, directory=True)
+    a = _identity(paths["authority"], scope, directory=True)
+    require(j == binding["journal_identity"] and a == plan["authority"]
+            and j["dev"] == a["dev"] and j["ino"] != a["ino"]
+            and all((v["uid"], v["gid"], v["mode"]) == (0, 0, 0o700)
+                    for v in (j, a)), "migration backing differs")
+    intent = {"schema": 1, "kind": MIGRATION_KIND,
+              "plan_sha256": binding["plan_sha256"]}
+    require(read_protected(journal / "intent.json", 65536, private=True) == canonical(intent)
+            and read_protected(journal / "epoch.json", 65536, private=True) ==
+                canonical(dict(intent, epoch="per-project")),
+            "migration epoch is not committed")
+    for name in ("rollback.json", "rollback-intent.json"):
+        _absent(journal / name)
+    destinations = {key: _identity(paths[key], scope, directory=True)
+                    for key in ("records", "receipts")}
+    require(all((v["dev"], v["uid"], v["gid"], v["mode"]) ==
+                (a["dev"], 0, 0, 0o700) for v in destinations.values())
+            and read_protected(journal / "destinations.json", 65536, private=True) ==
+                canonical(destinations), "migration destination pins differ")
+    locks = {}
+    for key in ("provision_lock", "receiver_lock", "project_lock"):
+        expected = (plan["project_lock"] if key == "project_lock" else
+                    {field: entries[key][field] for field in ("dev","ino","uid","gid","mode")})
+        actual = _identity(paths[key], scope, directory=False)
+        require(actual == expected and not actual["mode"] & 0o022,
+                "original migration lock identity differs")
+        if key != "project_lock":
+            require((actual["dev"], actual["uid"], actual["gid"], actual["mode"]) ==
+                    (a["dev"], 0, 0, 0o600), "invalid original private lock")
+        locks[key] = actual
+    stable = {**destinations, **locks}
+    require(len({(v["dev"], v["ino"]) for v in stable.values()}) == len(stable),
+            "aliased migration destination or lock")
+    for suffix in (".lock", ".installed.json", ".pending.json"):
+        _absent(paths["authority"] / (k + suffix))
+    for suffix in (".operation.json.lock", ".credential-ledger.json", ".operation.json"):
+        _absent(paths["authority"] / "https-receipts" / (k + suffix))
+    for parent in (paths["authority"], paths["authority"] / "https-receipts"):
+        require(not any(name.startswith("." + k) for name in os.listdir(parent)),
+                "legacy migration publication remains")
+    if selection is not None:
+        require(all(plan[key] == selection[key] for key in
+                    ("project","host_id","installation_id","state_volume_id"))
+                and all(selection["identities"][key] == value
+                        for key, value in stable.items()),
+                "operation does not select committed migration")
+    require(read_protected(binding_path, 65536, private=True) == raw
+            and _identity(journal, scope, directory=True) == j
+            and _identity(paths["authority"], scope, directory=True) == a,
+            "migration owner binding changed")
+    return {"plan_sha256": binding["plan_sha256"], "stable": stable}
+
+
+@contextmanager
+def authority_writer_guard(projects, scope):
+    """Acquire the original provision locks for an owner-selected affected set.
+
+    Trusted publisher must establish the COMPLETE affected Project set and
+    persistent consumer fence before use. No service/network calls, no other
+    locks while held. Refuse contention rather than wait or invent a lock.
+    """
+    projects = tuple(projects)
+    require(projects and all(type(p) is str and str(Path(p)) == p for p in projects)
+            and len(set(projects)) == len(projects), "invalid affected Project set")
+    ordered = sorted(projects)
+    before = {p: verify_committed_migration(p, scope) for p in ordered}
+    with ExitStack() as stack:
+        for p in ordered:
+            _, paths = _migration_paths(p, scope)
+            parent = open_dir(paths["provision_lock"].parent)
+            try:
+                fd = os.open(paths["provision_lock"].name,
+                             os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                             dir_fd=parent)
+            finally:
+                os.close(parent)
+            stack.callback(os.close, fd)
+            protected(os.fstat(fd), False)
+            require(scope.inode_identity(os.fstat(fd)) ==
+                    before[p]["stable"]["provision_lock"], "writer lock identity differs")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+        require(all(verify_committed_migration(p, scope) == before[p] for p in ordered),
+                "migration changed before authority publication")
+        yield
+        require(all(verify_committed_migration(p, scope) == before[p] for p in ordered),
+                "migration changed during authority publication")
+
+
 def apply_writable_mounts(rootfd, selection, scope):
+    """Trusted pre-dispatch gate; runtime-check still never calls this stage."""
+    runtime = read_protected(APPROVAL, 16384, private=True)
+    operation_path = scope.selection_path(Path(selection["project"]))
+    raw = read_protected(operation_path, 65536, private=True)
+    require(scope.parse(raw, runtime) == selection, "operation selection differs")
+    witness = verify_committed_migration(selection["project"], scope, selection=selection)
+    result = _apply_writable_mounts(rootfd, selection, scope)
+    require(read_protected(operation_path, 65536, private=True) == raw
+            and read_protected(APPROVAL, 16384, private=True) == runtime
+            and verify_committed_migration(selection["project"], scope,
+                                           selection=selection) == witness,
+            "operation migration changed before dispatch")
+    return result
+
+
+def _apply_writable_mounts(rootfd, selection, scope):
     """Overlay only the selected writable inodes onto live readonly data views.
 
     Future trusted operation supervisor calls this after immutable verification
