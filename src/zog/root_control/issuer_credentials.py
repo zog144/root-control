@@ -125,10 +125,69 @@ def _fsync(directory):
 
 def _paths(project):
     key = hashlib.sha256(str(project.path).encode()).hexdigest()
+    directory = AUTH_ROOT / "records" / key
     return (AUTH_ROOT / (key + ".approval.json"),
-            AUTH_ROOT / (key + ".installed.json"),
-            AUTH_ROOT / (key + ".pending.json"),
-            AUTH_ROOT / (key + ".lock"))
+            directory / (key + ".installed.json"),
+            directory / (key + ".pending.json"),
+            directory / (key + ".lock"))
+
+
+def _private_directory(path):
+    _check_root_directory(path)
+    info = path.lstat()
+    if info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o700:
+        raise IssuerCredentialError("issuer record directory is not private")
+
+
+def _check_layout(project):
+    approval, installed, pending, lock = _paths(project)
+    _private_directory(lock.parent.parent)
+    _private_directory(lock.parent)
+    # No legacy fallback, even when the successor record is missing.
+    for path in (installed, pending, lock):
+        try:
+            (AUTH_ROOT / path.name).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            raise IssuerCredentialError("legacy issuer record domain remains")
+    for entry in lock.parent.iterdir():
+        if entry.name not in (installed.name, pending.name, lock.name):
+            raise IssuerCredentialError("unresolved issuer record publication")
+    return approval, installed, pending, lock
+
+
+@contextmanager
+def _existing_lock(path, *, private=True, timeout=None):
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if private:
+            _check_lock_info(info)
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_mode & 0o022:
+            raise IssuerCredentialError("issuer Project lock is unsafe")
+        start = time.monotonic()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if timeout is not None and time.monotonic() - start >= timeout:
+                    raise IssuerCredentialError("issuer lock is busy") from None
+                time.sleep(0.02)
+        named = path.lstat()
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            raise IssuerCredentialError("issuer lock identity changed")
+        yield
+        named = path.lstat()
+        if (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+            raise IssuerCredentialError("issuer lock identity changed")
+    finally:
+        os.close(fd)
+
+
+def _project_lock(project):
+    return _existing_lock(project.lock_file, private=False, timeout=10)
 
 
 def _projection_paths(project):
@@ -148,23 +207,17 @@ def _authorization_id(approved):
 
 def _check_lock_info(info):
     if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-            or info.st_mode & 0o077 or info.st_nlink != 1):
+            or info.st_gid != 0 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
         raise IssuerCredentialError("issuer provision lock is unsafe")
 
 
 @contextmanager
 def _locked(project):
     _require_root()
-    _check_root_directory(AUTH_ROOT)
-    approval, installed, pending, lock = _paths(project)
-    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        _check_lock_info(os.fstat(fd))
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    approval, installed, pending, lock = _check_layout(project)
+    with _existing_lock(lock):
+        _check_layout(project)
         yield approval, installed, pending
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
 
 
 def _policy():
@@ -412,7 +465,8 @@ def _read_token(fd):
     return token
 
 
-def install_from_fd(project_root, token_fd, *, expected_authorization_id=None):
+def install_from_fd(project_root, token_fd, *, expected_authorization_id=None,
+                    check_current=None):
     """Privileged offline installer, invoked only by an approved local owner.
 
     Does not create approval files and is deliberately not a daemon RPC.
@@ -422,9 +476,10 @@ def install_from_fd(project_root, token_fd, *, expected_authorization_id=None):
     project = Project(Path(project_root))
     if str(Path(project_root)) != str(project.path):
         raise IssuerCredentialError("noncanonical issuer project")
-    from zog.box_control.locking import ProjectLock
-    with ProjectLock(project.lock_file, timeout_seconds=10), _locked(project) as paths:
+    with _project_lock(project), _locked(project) as paths:
         approval_path, ledger_path, pending_path = paths
+        if check_current is not None:
+            check_current()
         approved, grant = _authorization(project, approval_path)
         if (expected_authorization_id is not None
                 and _authorization_id(approved) != expected_authorization_id):
@@ -447,9 +502,12 @@ def install_from_fd(project_root, token_fd, *, expected_authorization_id=None):
         token = _read_token(token_fd)
         # The approval file is a root-owner installed durable authority, not
         # an attacker-selected destination or a station web credential export.
-        _atomic_json(AUTH_ROOT, pending_path.name, _receipt(approved, status="blocked"))
+        # Check pre-provisioned DNS directory before publishing any intent.
+        dfd = _opened_destination(project, approved, grant, create_dns=False)
+        os.close(dfd)
+        _atomic_json(pending_path.parent, pending_path.name, _receipt(approved, status="blocked"))
         try:
-            dfd = _opened_destination(project, approved, grant, create_dns=True)
+            dfd = _opened_destination(project, approved, grant, create_dns=False)
             try:
                 name = ".cloudflare-" + secrets.token_hex(12) + ".pending"
                 fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY |
@@ -474,13 +532,17 @@ def install_from_fd(project_root, token_fd, *, expected_authorization_id=None):
                         old is None or old["status"] != "installed"
                         or not _file_ok(dfd, grant["uid"], grant["gid"])):
                     raise IssuerCredentialError("existing issuer credential target is unsafe")
+                if check_current is not None:
+                    check_current(pending=approved)
                 os.rename(name, "cloudflare.ini", src_dir_fd=dfd, dst_dir_fd=dfd)
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
-            _atomic_json(AUTH_ROOT, ledger_path.name, _receipt(approved, status="installed"))
+            if check_current is not None:
+                check_current(pending=approved)
+            _atomic_json(ledger_path.parent, ledger_path.name, _receipt(approved, status="installed"))
             os.unlink(pending_path)
-            _fsync(AUTH_ROOT)
+            _fsync(ledger_path.parent)
         except Exception:
             # Keep durable pending receipt; never claim success after a failed
             # rename, fsync or audit barrier. No token is included in errors.
