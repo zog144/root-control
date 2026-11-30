@@ -28,6 +28,7 @@ from zog.host_identify import credential_delivery as cd
 from zog.host_identify import signatures
 from . import issuer_credentials as credentials
 from . import issuer_station_transfer as local
+from . import issuer_receiver_scope as scope
 from .issuer_receipt_common import (
     CredentialReceiptDenied, deny as _deny, root_regular as _root_regular,
     pairs as _pairs,
@@ -166,6 +167,8 @@ def _approval(project, profile, *, pending=None):
     approved, grant = credentials._authorization(project, approval_path)
     if pending is not None and approved != pending:
         _deny()
+    if scope._ACTIVE.get() is not None:
+        scope.check_live(project, grant=grant)
     ledger = credentials._read_protected(ledger_path, missing_ok=True)
     credentials._check_revision(ledger, approved)
     credentials._quiet(project)
@@ -456,6 +459,7 @@ def _current(project, profile, authority_key, authorization, *, pending=None):
     current = _authorization(project, profile, key)
     if current != authorization:
         _deny()
+    scope.check_live(project, profile=profile, authorization=current)
 
 
 def _current_locked(project, profile, authorization):
@@ -619,12 +623,14 @@ def _serialized(function):
         project = Project(Path(project_root))
         if str(project.path) != str(Path(project_root)):
             _deny()
-        with _receiver_lock(project):
-            try:
+        operation = {"receive_and_install": "receive", "cancel_pending": "cancel",
+                     "recover_acknowledgement": "recover"}[function.__name__]
+        try:
+            with scope.selected(project, operation, request_id=kwargs.get("request_id")), _receiver_lock(project):
                 return function(project_root, private_identity=private_identity,
                                 admission=admission, **kwargs)
-            except (cd.CredentialProtocolError, OSError, ValueError, TypeError, KeyError):
-                _deny()
+        except (cd.CredentialProtocolError, OSError, ValueError, TypeError, KeyError):
+            _deny()
     return run
 
 
@@ -677,6 +683,7 @@ def _acknowledge(project, binding, key, auth, private_identity, request_id, tran
     if op["phase"] == "installed":
         _assert_installed_bytes(project, binding)
     _current(project, binding, key, auth)
+    scope.check_live(project, request_id=request_id)
     request, payload = op["request"], op["ack_payload"]
     if not op["acknowledged"]:
         if op["phase"] == "installed":
@@ -851,6 +858,7 @@ def cancel_pending(project_root, *, private_identity, admission,
         if operation is None or operation["phase"] not in ("pending", "delivered"):
             _deny()
         request = operation["request"]
+        scope.check_live(project, request_id=request["request_id"])
         try:
             if (request["authorization_id"] != auth["authorization_id"]
                     or request["authorization_revision"] != auth["revision"]
