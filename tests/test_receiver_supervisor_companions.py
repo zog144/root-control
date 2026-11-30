@@ -1,5 +1,6 @@
 """Exact companion interoperation. Disposable root fixtures, never live issuer data."""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -192,12 +193,20 @@ def test_authority_writer_and_receiver_contend_on_original_migrated_inode(migrat
         assert os.waitstatus_to_exitcode(status)==0
         changed=dict(original,revision=original["revision"]+1)
         if change=="revoke":
-            changed.update(status="revoked",revoked_at=original["expires_at"]-1)
+            changed.update(status="revoked",revoked_at=t.operation["request"]["created_at"])
         temporary=authority.with_suffix(".pending")
         migration.put(temporary,cd.canonical(cd.sign_authorization(changed,key)))
+        with temporary.open("rb") as stream:
+            os.fsync(stream.fileno())
         os.replace(temporary,authority)
-        v._fsync_directory(authority.parent) if hasattr(v,"_fsync_directory") else None
+        directory=os.open(authority.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     assert authority.read_bytes()!=old
     with credentials._locked(p):
-        assert authority.read_bytes()==cd.canonical(cd.sign_authorization(changed,key))
+        assert cd.verify_authorization(json.loads(authority.read_bytes()),key.public_key(),
+            expected_issuer=original["issuer"],expected_binding=cd.binding(original),
+            now=t.operation["request"]["created_at"])==changed
     migration.check_side(t,"new")
