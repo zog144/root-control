@@ -52,3 +52,61 @@ envelope custody, original verification provenance, independent signer pin,
 guarded current authority, actual application and process custody, and durable
 challenge/sequence high-water remain native HOLD. This is not a native signer
 or receipt-promotion authorization.
+
+
+## #18 — independent signer sequence recovery, Stage 0 source only
+
+Receiving-owner source selection host-install a1161f9e7cdaf1af0a4aca1556a7118895fb500c
+(scoped root-control review 6141201862). The accepted #59 historical
+observation pair remains unchanged; this adds a separate offline helper.
+Exact lock order: owner directory flock, existing owner lock, original
+application lock, independent signer lock. Never reacquire earlier locks
+from the signer/witness/authority/terminal callback. No external network.
+The native adapter must tie the actual held owner/marker/ledger and app
+storage FDs to the selected mounted STATE and lock identities; the
+installer's current ancestry guard alone is not proof of all those FDs.
+
+SignerJournal in tools/archive_provider_signer_journal.py uses a dedicated
+root-owned 0700 directory and preexisting 0600 single-link signer.lock,
+selected by an independently approved canonical pin containing schema,
+directory, root and lock [dev,ino], attester public-key SHA256 and original
+transfer digest. Unique independent archive-only key and journal for a
+fresh isolated binding, no legacy migration; never reuse this key with
+another journal. Custody callback must prove persistent backing, original
+pin and key selection, including cross-reboot anti-rollback requirements.
+Never initialize from a missing prior journal. Explicit fresh unused-key
+proof is mandatory.
+
+Under that final lock, bind challenge to current policy, authority, owner
+ledger and original transfer. Independently verify live pending challenge
+and earlier nonce closure under the held owner/app locks; native callbacks
+must use real guarded descriptor/evidence, not fixture booleans. Allocate
+max(previous reserved sequence+1, receiver minimum), atomically publish
+and fsync reservation before invoking existing independent witness. Verify
+exact returned ACK payload and Ed25519 signature under the approved key.
+Publish signed event atomically and fsync before returning; inspect never
+returns a signature as a replay/promotion token. Reservation loss burns a
+sequence. Same nonce is never signed again; the receiver retires uncertain
+pending challenge and requests fresh nonce only after inspecting retained
+state. Retain history, bounded 32, no trimming, no reset or redelivery.
+
+Interrupted visible publication: re-sync directory before reporting or
+selecting sequence. Complete pending pre-rename candidate can be recovered
+only when it is exactly one reservation append or one previously reserved
+signature completion and an independent callback verifies the transition
+and owner context. Fsync candidate, recheck current/candidate and custody,
+rename and fsync parent; no signature output. Incomplete/foreign/initial
+pending state HOLD, preserve evidence. Actual fork exits and separate lock
+contention tested in dedicated root fixture, plus exact receiving-owner
+combined observe integration; ephemeral key and synthetic backing only.
+
+Terminal receipt/application publication remains separate and HOLD: fresh
+guarded original evidence plus exact terminal receipt identity/bytes,
+same owner/app lock scope and durable intent, never nested record_receipt
+or old ACK as a promotion token. Host-install owns owner ledger commit
+adapter; archive-mirror owns supported app pending/secret/metadata/tombstone
+reconciliation. Reestablish actual named file/directory barriers and
+validate exact visible terminal row on lost acknowledgement, or HOLD if
+ambiguity. Native mount-substitution, runtime/process/loader, independent
+signer custody, owner authority and interrupted terminal/app publication
+still require combined independent acceptance. No native start or secret FD.
