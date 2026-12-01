@@ -188,3 +188,16 @@ runs the existing receiver and kernel private bind tests. This is source
 and disposable evidence only, not actual native issuer migration, signer,
 live publisher installation, real verity runtime or production execution.
 Activation flags remain false.
+
+## 2026-12-01 — normalized distribution metadata
+
+Selected host-install e18977d5308fa380cbd8e96b512258bc4353201b,
+verifier blob 9ae99cc759419b578d7c8563bb03af2f2638cca7. Single METADATA
+Name is normalized with the existing canonical package name function;
+duplicate and foreign names are refused. No changes to the report schema,
+relocation receipt, independent outer approval or original receiver pins.
+Host-install audited actual 25 archives separately; public CI 46713200382
+passed 34 verifier and 56 original receiver tests per Python version,
+optional private full capsule fixture skipped. This pin is diagnostic only;
+new #55 first-party wheel bytes, native binary provenance, authenticated
+signer, exact immutable runtime and operation dispatch remain HOLD.

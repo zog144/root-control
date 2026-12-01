@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/host-install
-          ref: ddd17508c47fa69e03d6a7a5c17e748a170c81e3
+          ref: e18977d5308fa380cbd8e96b512258bc4353201b
           path: companions/host-install
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -60,8 +60,8 @@ jobs:
           python-version: ${{ matrix.python }}
       - name: Verify exact selected source companions and disabled receiver
         run: |
-          test "$(git -C companions/host-install rev-parse HEAD)" = ddd17508c47fa69e03d6a7a5c17e748a170c81e3
-          test "$(git hash-object companions/host-install/tools/verify_issuer_receiver_capsule.py)" = a93ee349d10a7028bc9c34a4f76479e1e1864d65
+          test "$(git -C companions/host-install rev-parse HEAD)" = e18977d5308fa380cbd8e96b512258bc4353201b
+          test "$(git hash-object companions/host-install/tools/verify_issuer_receiver_capsule.py)" = 9ae99cc759419b578d7c8563bb03af2f2638cca7
           test "$(git -C companions/box-control rev-parse HEAD)" = 73d64fb8b643e27667ac719080a37913c008b5dd
           test "$(git -C companions/image-build rev-parse HEAD)" = 1f07e83dbd80dacb9bed0d6494c697375f0e26cd
           test "$(git -C companions/host-identify rev-parse HEAD)" = 4a176373ff4cb47a66a8ab1b5fd3d6ff01ff2a3b
