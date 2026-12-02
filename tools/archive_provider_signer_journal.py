@@ -19,11 +19,13 @@ import stat
 import uuid
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 LIVE_ACTIVATION = False
 SCHEMA = "zog-archive-signer-reservations-v1"
-PIN_SCHEMA = "zog-archive-signer-pin-v1"
+PIN_SCHEMA = "zog-archive-signer-pin-v2"
+KEY = "signer-key.raw"
 NAME = "signer-sequences.json"
 LOCK = "signer.lock"
 TEMP = "." + NAME + ".pending"
@@ -115,28 +117,42 @@ def _unique(items):
     return result
 
 
-def _read(fd,name):
+def _named(fd,name,member):
+    before=os.fstat(member)
+    protected(before)
+    need(before.st_dev==os.fstat(fd).st_dev and mount_id(member)==mount_id(fd))
+    named=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC,dir_fd=fd)
+    try:
+        protected(os.fstat(named))
+        need(identity(os.fstat(named))==identity(before) and mount_id(named)==mount_id(member))
+    finally:os.close(named)
+    return before
+
+
+def _member_value(fd,name,member,guard,*,sync=False):
+    guard(member,name)
+    before=_named(fd,name,member)
+    need(0<before.st_size<=LIMIT)
+    data=os.pread(member,LIMIT+1,0)
+    if sync:os.fsync(member)
+    fingerprint=lambda st:(identity(st),st.st_mode,st.st_uid,st.st_gid,
+                           st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+    guard(member,name)
+    need(len(data)==before.st_size and fingerprint(before)==
+         fingerprint(_named(fd,name,member)))
+    value=json.loads(data,object_pairs_hook=_unique)
+    need(canonical(value)==data)
+    return value
+
+
+def _read(fd,name,guard,*,sync=False):
     try:
         member=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|
                        os.O_CLOEXEC,dir_fd=fd)
     except FileNotFoundError:
         return None
-    try:
-        before=os.fstat(member)
-        protected(before)
-        need(before.st_dev==os.fstat(fd).st_dev and mount_id(member)==mount_id(fd)
-             and 0<before.st_size<=LIMIT)
-        data=os.pread(member,LIMIT+1,0)
-        fingerprint=lambda st:(identity(st),st.st_mode,st.st_uid,st.st_gid,
-                               st.st_nlink,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
-        need(len(data)==before.st_size and fingerprint(before)==
-             fingerprint(os.fstat(member))==
-             fingerprint(os.stat(name,dir_fd=fd,follow_symlinks=False)))
-        value=json.loads(data,object_pairs_hook=_unique)
-        need(canonical(value)==data)
-        return value
-    finally:
-        os.close(member)
+    try:return _member_value(fd,name,member,guard,sync=sync)
+    finally:os.close(member)
 
 
 def _absent(fd,name):
@@ -151,18 +167,27 @@ class SignerJournal:
     """Trusted host-side primitive; no CLI, service, key export or transport.
 
     verify_custody must reestablish independently approved persistent
-    backing, protected path and unique key/journal selection. The context
+    backing, protected path and unique key/journal selection from actual
+    held state_fd, directory_fd, lock_fd, key_fd and optional member_fd/name.
+    The adapter must use the approved held key descriptor for signing; this
+    primitive checks its derived public key and verifies the witness output.
+    A zero-argument or v1 custody approval is not accepted. The context
     observer must check live owner/app locks, original transfer, current
     authority and exact durable pending challenge; all callbacks raise on
     disagreement. This module supplies the disk sequence invariant, not
     native admission or proof that the caller holds those other locks.
     """
     def __init__(self,directory,pin,approved_sha256,*,public_key,verify_custody):
-        exact(pin,"schema directory root lock attester_sha256 original_transfer_sha256")
+        exact(pin,"schema directory root lock key state state_identity backend attester_sha256 original_transfer_sha256")
         need(pin["schema"]==PIN_SCHEMA and digest(pin)==approved_sha256
              and type(pin["directory"]) is str and pin["directory"]==str(directory)
              and str(Path(pin["directory"]))==pin["directory"])
-        for k in ("root","lock"):
+        state=Path(pin["state"])
+        need(type(pin["state"]) is str and str(state)==pin["state"] and state.is_absolute()
+             and state!=Path("/") and ".." not in state.parts
+             and Path(directory).is_relative_to(state) and Path(directory)!=state
+             and pin["backend"] in ("root-directory","partition"))
+        for k in ("root","lock","key","state_identity"):
             need(type(pin[k]) is list and len(pin[k])==2 and
                  all(type(n) is int and n>=0 for n in pin[k]) and pin[k][1]>0)
         sha(pin["attester_sha256"])
@@ -171,48 +196,64 @@ class SignerJournal:
              hashlib.sha256(public_key).hexdigest()==pin["attester_sha256"]
              and callable(verify_custody))
         self.path=Path(directory)
+        self.state=state
+        self.public=public_key
         self.pin=copy.deepcopy(pin)
         self.key=Ed25519PublicKey.from_public_bytes(public_key)
         self.custody=verify_custody
 
     @contextmanager
     def _locked(self):
-        fd=_open_dir(self.path)
-        lock=None
+        state=_open_dir(self.state)
+        fd=lock=key=None
         try:
+            fd=_open_dir(self.path)
             lock=os.open(LOCK,os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK|
                          os.O_CLOEXEC,dir_fd=fd)
+            key=os.open(KEY,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|
+                        os.O_CLOEXEC,dir_fd=fd)
             protected(os.fstat(lock))
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            def guard():
-                self.custody()
+            def guard(member=None,name=None):
+                # The independently selected native observer MUST authenticate
+                # these actual held descriptors and stable backing, not reopen
+                # a different path or infer persistence from st_dev alone.
+                self.custody(state_fd=state,directory_fd=fd,lock_fd=lock,key_fd=key,
+                             member_fd=member,member_name=name)
+                protected(os.fstat(state),directory=True)
                 protected(os.fstat(fd),directory=True)
-                protected(os.fstat(lock))
-                need(identity(os.fstat(fd))==self.pin["root"]
-                     and identity(os.fstat(lock))==self.pin["lock"]
-                     and mount_id(lock)==mount_id(fd))
-                current=_open_dir(self.path)
-                try:
-                    need(identity(os.fstat(current))==self.pin["root"]
-                         and mount_id(current)==mount_id(fd))
-                    named=os.open(LOCK,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|
-                                  os.O_CLOEXEC,dir_fd=current)
-                    try:
-                        protected(os.fstat(named))
-                        need(identity(os.fstat(named))==self.pin["lock"]
-                             and mount_id(named)==mount_id(lock))
-                    finally:
-                        os.close(named)
-                finally:
-                    os.close(current)
-                need(set(os.listdir(fd))<={LOCK,NAME,TEMP})
+                need(identity(os.fstat(state))==self.pin["state_identity"]
+                     and identity(os.fstat(fd))==self.pin["root"]
+                     and identity(_named(fd,LOCK,lock))==self.pin["lock"]
+                     and identity(_named(fd,KEY,key))==self.pin["key"]
+                     and mount_id(fd)==mount_id(state))
+                system_root=os.open("/",os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
+                try:need((mount_id(state)==mount_id(system_root))==
+                         (self.pin["backend"]=="root-directory"))
+                finally:os.close(system_root)
+                for path,held in ((self.state,state),(self.path,fd)):
+                    current=_open_dir(path)
+                    try:need(identity(os.fstat(current))==identity(os.fstat(held))
+                             and mount_id(current)==mount_id(held))
+                    finally:os.close(current)
+                before=_named(fd,KEY,key)
+                need(before.st_size==32)
+                raw=os.pread(key,33,0)
+                need(len(raw)==32 and Ed25519PrivateKey.from_private_bytes(raw)
+                     .public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)==self.public)
+                after=_named(fd,KEY,key)
+                need((before.st_size,before.st_mtime_ns,before.st_ctime_ns)==
+                     (after.st_size,after.st_mtime_ns,after.st_ctime_ns))
+                if member is not None:
+                    need(name in (NAME,TEMP))
+                    _named(fd,name,member)
+                need(set(os.listdir(fd))<={LOCK,KEY,NAME,TEMP})
             guard()
             yield fd,guard
             guard()
         finally:
-            if lock is not None:
-                os.close(lock)
-            os.close(fd)
+            for item in (key,lock,fd,state):
+                if item is not None:os.close(item)
 
     def _validate_ack(self,ack,event):
         expected=event["payload"]
@@ -261,34 +302,45 @@ class SignerJournal:
         need(value["high_water"]==high)
         return value
 
-    def _load(self,fd):
+    def _load(self,fd,guard,*,sync=False):
         _absent(fd,TEMP)
-        value=_read(fd,NAME)
+        value=_read(fd,NAME,guard,sync=sync)
         need(value is not None)
         return self._validate(value)
 
-    def _publish(self,fd,guard,value):
+    def _finish_publication(self,fd,guard,member,value,before):
+        # Hold the SAME fsynced open file description through publication.
+        # Exact byte comparisons are against this descriptor, not a later
+        # reopen that might refer to an equivalent substituted inode.
+        need(_member_value(fd,TEMP,member,guard,sync=True)==value)
+        guard(member,TEMP)
+        need(_read(fd,NAME,guard)==before)
+        guard(member,TEMP)
+        need(_member_value(fd,TEMP,member,guard)==value)
+        os.replace(TEMP,NAME,src_dir_fd=fd,dst_dir_fd=fd)
+        need(_member_value(fd,NAME,member,guard)==value)
+        os.fsync(fd)
+        need(_member_value(fd,NAME,member,guard)==value)
+        _absent(fd,TEMP)
+        guard(member,NAME)
+
+    def _publish(self,fd,guard,value,*,before):
         self._validate(value)
         guard()
+        need(_read(fd,NAME,guard)==before)
         raw=canonical(value)
         need(len(raw)<=LIMIT)
-        member=os.open(TEMP,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|
+        member=os.open(TEMP,os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|
                        os.O_CLOEXEC,0o600,dir_fd=fd)
         try:
-            protected(os.fstat(member))
+            guard(member,TEMP)
             view=memoryview(raw)
             while view:
                 written=os.write(member,view)
                 need(written>0)
                 view=view[written:]
-            os.fsync(member)
-        finally:
-            os.close(member)
-        guard()
-        os.replace(TEMP,NAME,src_dir_fd=fd,dst_dir_fd=fd)
-        os.fsync(fd)
-        guard()
-        need(self._load(fd)==value)
+            self._finish_publication(fd,guard,member,value,before)
+        finally:os.close(member)
 
     def initialize_fresh(self,*,verify_unused_key):
         need(callable(verify_unused_key))
@@ -297,12 +349,12 @@ class SignerJournal:
             _absent(fd,TEMP)
             verify_unused_key()
             self._publish(fd,guard,dict(schema=SCHEMA,pin_sha256=digest(self.pin),
-                                        high_water=0,events=[]))
+                                        high_water=0,events=[]),before=None)
 
     def inspect(self):
         """No signature is returned as a replay token, even if durable."""
         with self._locked() as (fd,guard):
-            value=self._load(fd)
+            value=self._load(fd,guard,sync=True)
             os.fsync(fd)
             guard()
             return dict(high_water=value["high_water"],
@@ -321,33 +373,24 @@ class SignerJournal:
         """
         need(callable(verify_pending_transition))
         with self._locked() as (fd,guard):
-            current=_read(fd,NAME)
-            candidate=_read(fd,TEMP)
-            need(current is not None and candidate is not None)
-            self._validate(current)
-            self._validate(candidate)
-            a,b=current["events"],candidate["events"]
-            reservation=(len(b)==len(a)+1 and b[:-1]==a and b[-1]["ack"] is None)
-            signed=(len(a)>0 and len(b)==len(a) and b[:-1]==a[:-1]
-                    and a[-1]["ack"] is None and b[-1]["ack"] is not None
-                    and {k:v for k,v in b[-1].items() if k!="ack"}
-                    =={k:v for k,v in a[-1].items() if k!="ack"})
-            need(reservation or signed)
-            verify_pending_transition(copy.deepcopy(b[-1]))
             member=os.open(TEMP,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|
                            os.O_CLOEXEC,dir_fd=fd)
             try:
-                protected(os.fstat(member))
-                need(mount_id(member)==mount_id(fd))
-                os.fsync(member)
-                need(_read(fd,TEMP)==candidate and _read(fd,NAME)==current)
-                guard()
-                os.replace(TEMP,NAME,src_dir_fd=fd,dst_dir_fd=fd)
-                os.fsync(fd)
-                guard()
-                need(self._load(fd)==candidate)
-            finally:
-                os.close(member)
+                current=_read(fd,NAME,guard,sync=True)
+                candidate=_member_value(fd,TEMP,member,guard)
+                need(current is not None)
+                self._validate(current)
+                self._validate(candidate)
+                a,b=current["events"],candidate["events"]
+                reservation=(len(b)==len(a)+1 and b[:-1]==a and b[-1]["ack"] is None)
+                signed=(len(a)>0 and len(b)==len(a) and b[:-1]==a[:-1]
+                        and a[-1]["ack"] is None and b[-1]["ack"] is not None
+                        and {k:v for k,v in b[-1].items() if k!="ack"}
+                        =={k:v for k,v in a[-1].items() if k!="ack"})
+                need(reservation or signed)
+                verify_pending_transition(copy.deepcopy(b[-1]))
+                self._finish_publication(fd,guard,member,candidate,current)
+            finally:os.close(member)
 
     def attest(self,*,challenge,policy,authority,owner_ledger,original_transfer,
                verify_context,verify_previous_closed,witness):
@@ -368,7 +411,7 @@ class SignerJournal:
              and challenge["owner_sha256"]==digest(owner_ledger)
              and digest(original_transfer)==self.pin["original_transfer_sha256"])
         with self._locked() as (fd,guard):
-            value=self._load(fd)
+            value=self._load(fd,guard,sync=True)
             # Visible old reservation or signed record after failed parent sync
             # must be made durable before selecting the next sequence.
             os.fsync(fd)
@@ -387,15 +430,17 @@ class SignerJournal:
                 fresh_nonce=challenge["nonce"],
                 witness=dict(status=kind,installed_bytes_verified=kind=="installed"))
             event=dict(challenge=copy.deepcopy(challenge),payload=payload,ack=None)
+            before=copy.deepcopy(value)
             value["high_water"]=number
             value["events"].append(event)
-            self._publish(fd,guard,value)
+            self._publish(fd,guard,value,before=before)
             verify_context()
             ack=witness(number)
             self._validate_ack(ack,event)
             verify_context()
+            before=copy.deepcopy(value)
             event["ack"]=copy.deepcopy(ack)
-            self._publish(fd,guard,value)
+            self._publish(fd,guard,value,before=before)
             verify_context()
             guard()
             return ack
