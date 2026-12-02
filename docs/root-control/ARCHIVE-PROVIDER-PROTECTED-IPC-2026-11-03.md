@@ -110,3 +110,70 @@ validate exact visible terminal row on lost acknowledgement, or HOLD if
 ambiguity. Native mount-substitution, runtime/process/loader, independent
 signer custody, owner authority and interrupted terminal/app publication
 still require combined independent acceptance. No native start or secret FD.
+
+
+## 2026-12-02 — signer held-descriptor and selected backing correction (#18)
+
+Independent review 6153917881 accepted the nonce/sequence protocol but
+required actual synchronized descriptor retention and independently
+approved STATE/key backing. The successor does not change signed ACK fields,
+reservation, prior-nonce closure, sequence burn, or no-redelivery policy.
+
+The signer pin now uses zog-archive-signer-pin-v2, exact fields:
+schema, directory, root [dev,ino], lock [dev,ino], key [dev,ino],
+state (canonical absolute selected STATE root), state_identity [dev,ino],
+backend (root-directory or partition), attester_sha256 (raw public key
+digest), original_transfer_sha256. Independently approve the canonical pin
+digest. Directory is a strict descendant of STATE. This file-backed
+candidate selects preexisting private root-owned signer-key.raw (32-byte
+Ed25519 seed, 0600, single link) in the same protected 0700 signer directory.
+The corresponding independently approved public key must equal the public
+key derived from the actual held key fd. No production key created or
+written by these helpers; no key bytes in receipts, logs, or Git. A different
+key storage provider needs a separately reviewed binding.
+
+verify_custody now receives keyword descriptors state_fd, directory_fd,
+lock_fd, key_fd, member_fd and member_name (latter pair optional). It must
+verify the ACTUAL held descriptors against independently approved persistent
+installation/STATE/backing and exclusive key custody, including across-boot
+anti-rollback, not just reopen matching paths. The trusted witness adapter
+must use the approved held key fd, not an independently selected key file.
+The code also independently requires named inode and mount-ID agreement,
+selected root-directory vs partition relation, no foreign nested signer
+mount, protected DAC, exact key public identity, and matching actual journal
+and temporary members. Old zero-argument callbacks and old v1 pins are not
+accepted. Do not relabel or reset a prior journal. No existing native
+signer migration is authorized; review separate continuity evidence if
+there is a preexisting v1 journal. New source tests use ephemeral keys.
+
+Normal publication creates one O_RDWR private temp, compares its exact
+canonical bytes, fsyncs the same fd, checks name/mount and prior state,
+keeps that descriptor open through rename, checks the new name, fsyncs
+parent and rechecks exact bytes on that same descriptor. Pre-rename
+recovery likewise opens the candidate once, verifies the exact permitted
+transition and owner context, fsyncs and publishes the same descriptor;
+no reopen of a potentially byte-equivalent substituted inode as evidence.
+Unexpected pending or incomplete state HOLD. Inspect/reserve sync the
+actual retained journal file before parent barrier. Keep original owner
+directory -> owner lock -> application lock -> signer lock order.
+
+Source tests cover two equivalent-byte temporary substitution faults
+(normal and recovery), exact synchronized fd through rename, approved
+key/backing refusal, five actual same-device private bind negatives
+(key, lock, current journal, pending journal, directory), plus original
+signer interruption/nonce tests and exact host-install 74560c64 combined
+observe_signer adapter. Source fixtures do not establish real key/backing
+provenance or a native writer fence.
+
+Host-install 74560c6451e885399c03afdc2524a00f56cb286e scoped independent
+ACCEPT (review 6157222348): actual held owner/app descriptor admission,
+fresh signed observation and original receipt/terminal intent/ledger
+publication under original lock scope. CI 46916471096: 40+23+5 per
+Python version; separate 46916471074: 37 each. Those runs pin previous
+signer 798eb89a. Host-install must adapt new v2 pin/key/actual-descriptor
+observer and rerun actual combined terminal publication tests. Archive-mirror
+owns application-side original pending/secret/metadata/tombstone/receipt
+reconciliation; use the held original app directory fd, verify every actual
+member, preserve original IDs/bytes, no nested lock or second install/FD.
+Joint independent review, authenticated live backing/authority/process/loader
+and native signer custody remain HOLD. No production activation.
