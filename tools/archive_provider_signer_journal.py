@@ -90,7 +90,7 @@ def mount_id(fd):
     return int(rows[0])
 
 
-def _open_dir(path):
+def _open_dir(path, *, private=True):
     need(path.is_absolute() and path!=Path("/") and ".." not in path.parts)
     fd=os.open("/",os.O_RDONLY|os.O_DIRECTORY|os.O_CLOEXEC)
     try:
@@ -102,7 +102,7 @@ def _open_dir(path):
             st=os.fstat(fd)
             need(stat.S_ISDIR(st.st_mode) and (st.st_uid,st.st_gid)==(0,0)
                  and not st.st_mode&0o7022)
-        protected(os.fstat(fd),directory=True)
+        if private:protected(os.fstat(fd),directory=True)
         return fd
     except BaseException:
         os.close(fd)
@@ -204,7 +204,7 @@ class SignerJournal:
 
     @contextmanager
     def _locked(self):
-        state=_open_dir(self.state)
+        state=_open_dir(self.state,private=False)
         fd=lock=key=None
         try:
             fd=_open_dir(self.path)
@@ -220,7 +220,9 @@ class SignerJournal:
                 # a different path or infer persistence from st_dev alone.
                 self.custody(state_fd=state,directory_fd=fd,lock_fd=lock,key_fd=key,
                              member_fd=member,member_name=name)
-                protected(os.fstat(state),directory=True)
+                st=os.fstat(state)
+                need(stat.S_ISDIR(st.st_mode) and (st.st_uid,st.st_gid)==(0,0)
+                     and not st.st_mode&0o7022)
                 protected(os.fstat(fd),directory=True)
                 need(identity(os.fstat(state))==self.pin["state_identity"]
                      and identity(os.fstat(fd))==self.pin["root"]
@@ -232,7 +234,7 @@ class SignerJournal:
                          (self.pin["backend"]=="root-directory"))
                 finally:os.close(system_root)
                 for path,held in ((self.state,state),(self.path,fd)):
-                    current=_open_dir(path)
+                    current=_open_dir(path,private=path!=self.state)
                     try:need(identity(os.fstat(current))==identity(os.fstat(held))
                              and mount_id(current)==mount_id(held))
                     finally:os.close(current)
