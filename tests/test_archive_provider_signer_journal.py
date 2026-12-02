@@ -13,7 +13,8 @@ import uuid
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption
+import subprocess
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("signer",ROOT/"tools/archive_provider_signer_journal.py")
@@ -21,15 +22,25 @@ s=importlib.util.module_from_spec(spec);spec.loader.exec_module(s)
 pytestmark=pytest.mark.skipif(os.geteuid()!=0 or os.getegid()!=0,reason="actual root custody lane")
 
 
-def create(path,public,transfer,check):
+def create(path,key,transfer,check):
+    public=key.public_key().public_bytes(Encoding.Raw,PublicFormat.Raw)
     path.mkdir(mode=0o700)
     lock=path/s.LOCK
     lock.touch(mode=0o600)
+    key_path=path/s.KEY
+    key_path.write_bytes(key.private_bytes(Encoding.Raw,PrivateFormat.Raw,NoEncryption()))
+    key_path.chmod(0o600)
     pin=dict(schema=s.PIN_SCHEMA,directory=str(path),root=s.identity(path.stat()),
+             state=str(path.parent),state_identity=s.identity(path.parent.stat()),
+             backend="root-directory",key=s.identity(key_path.stat()),
              lock=s.identity(lock.stat()),attester_sha256=hashlib.sha256(public).hexdigest(),
              original_transfer_sha256=s.digest(transfer))
+    def custody(**fds):
+        assert s.identity(os.fstat(fds["state_fd"]))==pin["state_identity"]
+        assert s.identity(os.fstat(fds["key_fd"]))==pin["key"]
+        check(**fds)
     def journal():
-        return s.SignerJournal(path,pin,s.digest(pin),public_key=public,verify_custody=check)
+        return s.SignerJournal(path,pin,s.digest(pin),public_key=public,verify_custody=custody)
     journal().initialize_fresh(verify_unused_key=lambda:None)
     return journal
 
@@ -46,10 +57,12 @@ def fixture():
         authority=dict(revision=1,status="approved")
         owner=dict(phase="installing")
         gates=dict(custody=True,current=True,closed=set())
-        def check():s.need(gates["custody"])
+        def check(**fds):
+            s.need(gates["custody"])
+            if gates.get("observe"):gates["observe"](**fds)
         def live():s.need(gates["current"])
         def closed(nonce):s.need(nonce in gates["closed"])
-        journal=create(path,public,transfer,check)
+        journal=create(path,key,transfer,check)
         def challenge(minimum=1,kind="installed"):
             return dict(nonce=str(uuid.uuid4()),kind=kind,policy_sha256=s.digest(policy),
                         authority_sha256=s.digest(authority),owner_sha256=s.digest(owner),
@@ -168,13 +181,16 @@ def test_no_reset_or_substitution(fixture,fault):
         if hold is not None:os.close(hold)
 
 
-def test_exact_owner_app_signer_lock_order_and_fresh_nonce():
+def test_exact_owner_app_signer_lock_order_and_fresh_nonce(monkeypatch):
     """Actual installer journal and app lock, synthetic signer and backing."""
     if not os.environ.get("ZOG_ARCHIVE_RECOVERY_COMPANION"):
         pytest.skip("exact companion lane")
     companion=Path(os.environ["ZOG_ARCHIVE_RECOVERY_COMPANION"])
     sys.path.insert(0,str(companion/"tests"))
-    from test_archive_ack_recovery import make_target
+    import test_archive_ack_recovery as companion_test
+    key=Ed25519PrivateKey.generate()
+    monkeypatch.setattr(companion_test,"Ed25519PrivateKey",SimpleNamespace(generate=lambda:key))
+    make_target=companion_test.make_target
     from zog.host_install import archive_state_lock_custody as custody
     from zog.host_install import archive_ack_recovery as journal
     with tempfile.TemporaryDirectory(dir="/root",prefix="zog-archive-join-") as base:
@@ -190,7 +206,7 @@ def test_exact_owner_app_signer_lock_order_and_fresh_nonce():
         j=t.journal(c)
         ledger=json.loads(t.ledger.read_bytes())
         transfer=ledger["original_ack_evidence"][t.req["request_id"]]["transfer"]
-        signer=create(root/"signer",j.key,transfer,lambda:None)
+        signer=create(root/"signer",key,transfer,lambda **_:None)
         j.initialize_fresh(verify_unused_signer=t.unused)
         def observe(ch,loss=False):
             def guard():
@@ -223,3 +239,87 @@ def test_exact_owner_app_signer_lock_order_and_fresh_nonce():
         j.retire_pending()
         assert j.observe(**t.opts,attest=observe)["last_accepted"]==3
         t.unchanged()
+
+
+@pytest.mark.parametrize("recovery",[False,True])
+def test_equivalent_temporary_inode_substitution_refused(fixture,monkeypatch,recovery):
+    f=fixture;c=f.challenge()
+    if recovery:
+        original=os.replace
+        with monkeypatch.context() as m:
+            def interrupt(src,dst,*args,**kwargs):
+                if dst==s.NAME:raise OSError("before rename")
+                return original(src,dst,*args,**kwargs)
+            m.setattr(os,"replace",interrupt)
+            with pytest.raises(OSError):f.attest(c)
+    sync=os.fsync
+    switched=False
+    def substitute(fd):
+        nonlocal switched
+        sync(fd)
+        temp=f.path/s.TEMP
+        if not switched and temp.exists() and os.fstat(fd).st_ino==temp.stat().st_ino:
+            switched=True
+            replacement=f.path/"replacement"
+            replacement.write_bytes(temp.read_bytes());replacement.chmod(0o600)
+            os.replace(replacement,temp)
+    monkeypatch.setattr(os,"fsync",substitute)
+    with pytest.raises(s.SignerHold):
+        if recovery:f.journal().recover_publication(verify_pending_transition=lambda _:None)
+        else:f.attest(c)
+    assert switched
+    assert json.loads((f.path/s.NAME).read_bytes())["high_water"]==0
+    assert (f.path/s.TEMP).exists()
+
+
+def test_same_synced_descriptor_survives_rename_and_parent_barrier(fixture,monkeypatch):
+    f=fixture;seen=[];synced=set();real=os.fsync
+    def track(fd):
+        synced.add((fd,os.fstat(fd).st_ino));real(fd)
+    def observe(**fds):
+        if fds["member_name"] is not None:
+            member=fds["member_fd"]
+            seen.append((fds["member_name"],member,os.fstat(member).st_ino))
+    f.gates["observe"]=observe
+    monkeypatch.setattr(os,"fsync",track)
+    f.attest(f.challenge())
+    for name,fd,ino in seen:
+        if name==s.TEMP and (fd,ino) in synced:
+            assert (s.NAME,fd,ino) in seen
+    assert any(name==s.TEMP and (fd,ino) in synced for name,fd,ino in seen)
+
+
+@pytest.mark.parametrize("name",[s.KEY,s.LOCK,s.NAME])
+def test_actual_descriptor_backing_refusal(fixture,name):
+    f=fixture
+    if name==s.KEY:
+        (f.path/name).write_bytes(b"x"*32)
+    else:
+        def observe(**fds):
+            if name==s.LOCK or fds["member_name"]==s.NAME:raise s.SignerHold("backing refused")
+        f.gates["observe"]=observe
+    with pytest.raises(s.SignerHold):f.journal().inspect()
+
+
+@pytest.mark.skipif(os.environ.get("ZOG_ARCHIVE_SIGNER_MOUNTS")!="1",
+                    reason="separate private namespace mount lane")
+@pytest.mark.parametrize("name",[s.KEY,s.LOCK,s.NAME,s.TEMP,"directory"])
+def test_same_device_bind_substitution(fixture,name,monkeypatch):
+    f=fixture
+    if name==s.TEMP:
+        with monkeypatch.context() as m:
+            real=os.replace
+            def interrupt(src,dst,*args,**kwargs):
+                if dst==s.NAME:raise OSError("before rename")
+                return real(src,dst,*args,**kwargs)
+            m.setattr(os,"replace",interrupt)
+            with pytest.raises(OSError):f.attest(f.challenge())
+    path=f.path if name=="directory" else f.path/name
+    original=path.stat()
+    subprocess.run(["mount","--bind",str(path),str(path)],check=True)
+    try:
+        assert (path.stat().st_dev,path.stat().st_ino)==(original.st_dev,original.st_ino)
+        with pytest.raises((s.SignerHold,OSError)):
+            if name==s.TEMP:f.journal().recover_publication(verify_pending_transition=lambda _:None)
+            else:f.journal().inspect()
+    finally:subprocess.run(["umount",str(path)],check=True)
