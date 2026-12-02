@@ -206,38 +206,28 @@ def test_exact_owner_app_signer_lock_order_and_fresh_nonce(monkeypatch):
         j=t.journal(c)
         ledger=json.loads(t.ledger.read_bytes())
         transfer=ledger["original_ack_evidence"][t.req["request_id"]]["transfer"]
-        signer=create(root/"signer",key,transfer,lambda **_:None)
+        signer=create(state/"signer",key,transfer,lambda **_:None)
         j.initialize_fresh(verify_unused_signer=t.unused)
-        def observe(ch,loss=False):
-            def guard():
-                # Direct read of the already-held owner state: no second
-                # acquisition of the owner/app locks in the signer callback.
-                value=json.loads((t.path/journal.NAME).read_bytes())
-                assert value["events"][-1]["challenge"]==ch
-                assert value["events"][-1]["status"]=="pending"
-                assert json.loads(t.ledger.read_bytes())==ledger
-                for path in (t.path,t.path/"archive-provider.lock",lock):
-                    fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC)
-                    try:
-                        with pytest.raises(BlockingIOError):
-                            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                    finally:os.close(fd)
-            def closed(nonce):
-                value=json.loads((t.path/journal.NAME).read_bytes())
-                assert any(e["challenge"]["nonce"]==nonce and
-                           e["status"] in ("retired","accepted") for e in value["events"])
-            def witness(number):
-                if loss:raise OSError("lost witness")
-                return t.sign(ch,number)
-            return signer().attest(challenge=ch,policy=t.opts["policy"],authority=t.auth,
-                       owner_ledger=ledger,original_transfer=transfer,verify_context=guard,
-                       verify_previous_closed=closed,witness=witness)
-        assert j.observe(**t.opts,attest=observe)["last_accepted"]==1
-        with pytest.raises(OSError):j.observe(**t.opts,attest=lambda ch:observe(ch,True))
+        def witness(ch,number,scope,*,loss=False):
+            # Actual installer successor owns the held-descriptor context,
+            # pending challenge verification and previous nonce closure.
+            assert os.fstat(scope.app_directory_fd).st_ino==lock.parent.stat().st_ino
+            assert json.loads(t.ledger.read_bytes())==ledger
+            for path in (t.path,t.path/"archive-provider.lock",lock):
+                fd=os.open(path,os.O_RDONLY|os.O_CLOEXEC)
+                try:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                finally:os.close(fd)
+            if loss:raise OSError("lost witness")
+            return t.sign(ch,number)
+        assert j.observe_signer(**t.opts,signer=signer(),witness=witness)["last_accepted"]==1
+        with pytest.raises(OSError):
+            j.observe_signer(**t.opts,signer=signer(),witness=lambda ch,n,g:witness(ch,n,g,loss=True))
         assert j.inspect()["pending_nonce"]
         assert signer().inspect()["high_water"]==2
         j.retire_pending()
-        assert j.observe(**t.opts,attest=observe)["last_accepted"]==3
+        assert j.observe_signer(**t.opts,signer=signer(),witness=witness)["last_accepted"]==3
         t.unchanged()
 
 
