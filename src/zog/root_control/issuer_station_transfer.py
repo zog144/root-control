@@ -160,8 +160,7 @@ def publish_projection(project_root, projection_fd, *, reader_uid, reader_gid):
     if (type(reader_uid) is not int or not 1 <= reader_uid < 2**31
             or type(reader_gid) is not int or not 1 <= reader_gid < 2**31):
         raise credentials.IssuerCredentialError("invalid approved vault reader identity")
-    from zog.box_control.locking import ProjectLock
-    with ProjectLock(project.lock_file, timeout_seconds=10), credentials._locked(project) as paths:
+    with credentials._project_lock(project), credentials._locked(project) as paths:
         approval_path, installed_path, pending_path = paths
         approved, _ = credentials._authorization(project, approval_path)
         if pending_path.exists() or pending_path.is_symlink():
@@ -195,7 +194,7 @@ def publish_projection(project_root, projection_fd, *, reader_uid, reader_gid):
 def _checked_current(project):
     credentials._require_root()
     credentials._check_root_directory(credentials.AUTH_ROOT)
-    approval_path, installed_path, pending_path, _ = credentials._paths(project)
+    approval_path, installed_path, pending_path, _ = credentials._check_layout(project)
     if pending_path.exists() or pending_path.is_symlink():
         raise credentials.IssuerCredentialError("unfinished issuer install")
     approved, _grant = credentials._authorization(project, approval_path)

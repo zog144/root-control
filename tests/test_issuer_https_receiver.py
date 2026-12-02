@@ -3,6 +3,8 @@
 Synthetic keys and fake FD installer ONLY; never a real protected credential.
 """
 import base64
+from contextlib import contextmanager
+import uuid
 import hashlib
 import json
 import os
@@ -19,6 +21,7 @@ from zog.root_control import issuer_https_receiver as receiver
 from zog.root_control.issuer_receipt_common import CredentialReceiptDenied
 
 VECTOR = Path(__file__).parent / "fixtures" / "credential-delivery-v1-vector.json"
+REAL_AUTHORIZATION = receiver._authorization
 
 
 def fixture():
@@ -160,9 +163,9 @@ def test_exact_rfc9421_request_and_secret_free_install_receipt():
 def test_durable_pending_unknown_and_explicit_rotation(tmp_path, monkeypatch):
     v, _, _ = fixture()
     project = type("ProjectStub", (), {"path": Path("/approved/project")})()
-    root = tmp_path/"https-receipts"
-    root.mkdir()
     monkeypatch.setattr(receiver.credentials, "AUTH_ROOT", tmp_path)
+    root, _, _ = receiver._state_paths(project)
+    root.mkdir(parents=True)
     monkeypatch.setattr(receiver.credentials, "_check_root_directory", lambda *_: None)
     monkeypatch.setattr(receiver, "_root_regular", lambda path, **kwargs: Path(path).read_bytes())
     auth = v["authorization"]
@@ -213,13 +216,54 @@ def recovery(tmp_path, monkeypatch):
     project = tmp_path/"project"
     project.mkdir()
     p["project"] = str(project)
-    root = tmp_path/"https-receipts"
-    root.mkdir()
     monkeypatch.setattr(receiver.credentials, "AUTH_ROOT", tmp_path)
+    proj = receiver.Project(project)
+    root, _, operation_name = receiver._state_paths(proj)
+    root.mkdir(parents=True, mode=0o700)
+    (root/(operation_name+".lock")).touch(mode=0o600)
+    _, _, _, provision = receiver.credentials._paths(proj)
+    provision.parent.mkdir(parents=True, mode=0o700)
+    provision.touch(mode=0o600)
+    proj.state_dir.mkdir(parents=True)
+    proj.lock_file.touch(mode=0o600)
+    dns = proj.state_dir/"mounts/persistent"/p["storage_id"]/"certificate-data/dns"
+    dns.mkdir(parents=True, mode=0o700)
+    scope = receiver.scope
+    runtime = tmp_path/"receiver-runtime"
+    (runtime/"operations").mkdir(parents=True)
+    (runtime/"approval.json").write_bytes(b"synthetic runtime approval")
+    monkeypatch.setattr(scope,"RUNTIME",runtime)
+    monkeypatch.setattr(scope,"AUTH_ROOT",tmp_path)
+    monkeypatch.setattr(scope,"read_protected",lambda path: Path(path).read_bytes())
+    # Model the root/grant ownership only; retain actual inode identity,
+    # selected operation, approval byte rereads and all advisory lock opens.
+    def verify_inode(value,key,st):
+        scope.require(scope.inode_identity(st)==value["identities"][key])
+    monkeypatch.setattr(scope,"verify_inode",verify_inode)
+    original_selected = scope.selected
+    @contextmanager
+    def selected(proj, operation, *, request_id=None):
+        retained = receiver._operation(proj)
+        value = dict(schema=scope.SCHEMA,operation=operation,
+            operation_id=str(uuid.uuid4()),project=str(proj.path),
+            **{k:p[k] for k in ("host_id","installation_id","state_volume_id",
+                                "host_fingerprint","grant_id","storage_id")},
+            uid=p["consumer_uid"],gid=os.getgid() or 1,
+            profile_sha256=scope.digest(scope.canonical(p)),
+            authorization_sha256=scope.digest(scope.canonical(a)),
+            runtime_approval_sha256=scope.digest((runtime/"approval.json").read_bytes()),
+            request_id=None if operation=="receive" else retained["request"]["request_id"],
+            identities={})
+        value["identities"]={k:scope.inode_identity(path.lstat())
+                             for k,path in scope.paths(value).items()}
+        scope.selection_path(proj.path).write_bytes(scope.canonical(value))
+        with original_selected(proj,operation,request_id=request_id) as selected_value:
+            yield selected_value
+    monkeypatch.setattr(scope,"selected",selected)
     monkeypatch.setattr(receiver.credentials, "_require_root", lambda: None)
     monkeypatch.setattr(receiver.credentials, "_check_root_directory", lambda *_: None)
     monkeypatch.setattr(receiver.credentials, "_check_lock_info", lambda *_: None)
-    monkeypatch.setattr(receiver.credentials, "_locked", lambda *_: nullcontext())
+    monkeypatch.setattr(receiver.credentials, "_private_directory", lambda *_: None)
     monkeypatch.setattr(receiver, "_root_regular", lambda path, **kw: Path(path).read_bytes())
     monkeypatch.setattr(receiver, "LIVE_NETWORK_ACTIVATION", True)
     monkeypatch.setattr(receiver, "_profile", lambda proj: {
@@ -232,7 +276,9 @@ def recovery(tmp_path, monkeypatch):
     # Keep real _current() and signature/ledger validators. Only the protected
     # installation/owner readbacks and transport are synthetic here.
     installed = []
-    def installer(proj, fd, *, expected_authorization_id):
+    def installer(proj, fd, *, expected_authorization_id, check_current):
+        with receiver.credentials._project_lock(receiver.Project(proj)), receiver.credentials._locked(receiver.Project(proj)):
+            check_current()
         assert expected_authorization_id == p["authorization_id"]
         assert os.read(fd,4096) == base64.b64decode(v["delivery"]["secret"])
         installed.append(True)
@@ -446,3 +492,39 @@ def test_source_default_blocks_even_pretend_native_acceptance(monkeypatch):
             admission={"status":"protected-source-preflight-only",
                        "native_https_accepted":True,
                        "owner":{"status":"retained"}})
+
+
+@pytest.mark.parametrize("boundary", ["delivery-return", "ack-return"])
+@pytest.mark.parametrize("change", ["replace", "revoke"])
+def test_running_receiver_observes_atomic_signed_authority_change(recovery, monkeypatch, boundary, change):
+    project, p, a, station, installed, kwargs = recovery
+    _, _, ca = fixture()
+    # Exercise actual signature and revision checks against a live directory
+    # view, not a mock that holds a frozen authorization dictionary.
+    path = project.path/"live-authority.json"
+    path.write_bytes(cd.canonical(cd.sign_authorization(a, ca)))
+    monkeypatch.setattr(receiver, "_signed_authorization_path", lambda _: path)
+    monkeypatch.setattr(receiver, "_authorization", REAL_AUTHORIZATION)
+    original = path.stat().st_ino
+    def transport(prepared, profile, *, expected_status):
+        result = station(prepared, profile, expected_status=expected_status)
+        if ((boundary=="delivery-return" and expected_status==200)
+                or (boundary=="ack-return" and expected_status==204)):
+            changed = dict(a, revision=a["revision"]+1)
+            if change=="revoke":
+                changed.update(status="revoked", revoked_at=int(time.time()))
+            temporary=path.with_suffix(".pending")
+            temporary.write_bytes(cd.canonical(cd.sign_authorization(changed,ca)))
+            os.replace(temporary,path)
+        return result
+    kwargs=dict(kwargs,transport=transport)
+    with pytest.raises(CredentialReceiptDenied):
+        receiver.receive_and_install(project.path,**kwargs)
+    assert path.stat().st_ino != original
+    op=receiver._operation(project)
+    assert not op["acknowledged"]
+    if boundary=="delivery-return":
+        assert op["phase"]=="pending" and installed==[] and station.posts==[]
+    else:
+        assert op["phase"]=="installed" and installed==[True] and len(station.posts)==1
+    assert op["ledger"]["rotation_required"] or op["phase"]=="installed"

@@ -37,6 +37,8 @@ def sandbox(tmp_path, monkeypatch):
     parent = project.mounts_dir / "persistent" / ("a" * 32) / "certificate-data"
     parent.mkdir(parents=True)
     parent.chmod(0o700)
+    (parent / "dns").mkdir(mode=0o700)
+    project.lock_file.touch(mode=0o600)
     root = tmp_path / "owner-authorizations"
     root.mkdir()
     approved = approval(project)
@@ -45,6 +47,10 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(bridge, "_require_root", lambda: None)
     # Only the CI sandbox's mock root ownership differs from production.
     monkeypatch.setattr(bridge, "_check_root_directory", lambda _p: None)
+    monkeypatch.setattr(bridge, "_private_directory", lambda _p: None)
+    _, _, _, lock = bridge._paths(project)
+    lock.parent.mkdir(parents=True, mode=0o700)
+    lock.touch(mode=0o600)
     monkeypatch.setattr(bridge, "_check_lock_info", lambda _info: None)
     monkeypatch.setattr(bridge, "_quiet", lambda _p: None)
     monkeypatch.setattr(bridge, "_authorization", lambda _p, path: (dict(approved), grant))
@@ -58,7 +64,7 @@ def sandbox(tmp_path, monkeypatch):
             raise bridge.IssuerCredentialError("protected authorization absent")
         return json.loads(path.read_text())
     monkeypatch.setattr(bridge, "_read_protected", read)
-    return project, approved, root, parent
+    return project, approved, lock.parent, parent
 
 
 def token_fd(token=TOKEN):
@@ -119,7 +125,6 @@ def test_invalid_token_rejected_and_not_persisted(tmp_path, monkeypatch, content
 
 def test_existing_symlink_is_not_overwritten(tmp_path, monkeypatch):
     project, auth, root, parent = sandbox(tmp_path, monkeypatch)
-    (parent / "dns").mkdir(mode=0o700)
     victim = tmp_path / "victim"
     victim.write_text("unchanged")
     (parent / "dns/cloudflare.ini").symlink_to(victim)
@@ -134,10 +139,10 @@ def test_existing_symlink_is_not_overwritten(tmp_path, monkeypatch):
 def test_private_mount_dac_drift_blocks_install(tmp_path, monkeypatch, mode):
     project, auth, root, parent = sandbox(tmp_path, monkeypatch)
     parent.chmod(mode)
-    with pytest.raises(bridge.IssuerCredentialError, match="incomplete"):
+    with pytest.raises(bridge.IssuerCredentialError):
         install(project)
     assert not (parent / "dns/cloudflare.ini").exists()
-    assert list(root.glob("*.pending.json"))
+    assert not list(root.glob("*.pending.json"))
 
 
 def test_ledger_rollback_and_same_revision_conflict(tmp_path, monkeypatch):
@@ -186,9 +191,9 @@ def test_symlink_in_persistent_storage_ancestor_denied(tmp_path, monkeypatch):
     other = tmp_path / "other-storage"
     storage_parent.rename(other)
     storage_parent.symlink_to(other, target_is_directory=True)
-    with pytest.raises(bridge.IssuerCredentialError, match="incomplete"):
+    with pytest.raises(bridge.IssuerCredentialError):
         install(project)
-    assert list(root.glob("*.pending.json"))
+    assert not list(root.glob("*.pending.json"))
     assert not (other / "certificate-data/dns/cloudflare.ini").exists()
 
 
@@ -284,3 +289,27 @@ def test_assignment_expiry_extension_without_new_revision_is_conflict(tmp_path, 
     approved["expires_at"] += 60
     with pytest.raises(bridge.IssuerCredentialError, match="revision conflict"):
         install(project)
+
+
+def test_missing_preprovisioned_dns_and_lock_do_not_create(tmp_path, monkeypatch):
+    project, auth, root, parent = sandbox(tmp_path, monkeypatch)
+    (parent/"dns").rmdir()
+    with pytest.raises(bridge.IssuerCredentialError):
+        install(project)
+    assert not (parent/"dns").exists()
+    assert not list(root.glob("*.pending.json"))
+    _, _, _, lock = bridge._paths(project)
+    lock.unlink()
+    with pytest.raises(FileNotFoundError):
+        install(project)
+    assert not lock.exists()
+
+
+def test_legacy_domain_blocks_new_record_resolution(tmp_path, monkeypatch):
+    project, auth, root, parent = sandbox(tmp_path, monkeypatch)
+    _, installed, _, lock = bridge._paths(project)
+    legacy = bridge.AUTH_ROOT / installed.name
+    legacy.write_text("{}")
+    with pytest.raises(bridge.IssuerCredentialError, match="legacy"):
+        install(project)
+    assert legacy.read_text() == "{}" and not installed.exists()

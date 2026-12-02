@@ -28,6 +28,7 @@ from zog.host_identify import credential_delivery as cd
 from zog.host_identify import signatures
 from . import issuer_credentials as credentials
 from . import issuer_station_transfer as local
+from . import issuer_receiver_scope as scope
 from .issuer_receipt_common import (
     CredentialReceiptDenied, deny as _deny, root_regular as _root_regular,
     pairs as _pairs,
@@ -152,11 +153,22 @@ def _projection(project, approved):
         _deny()
 
 
-def _approval(project, profile):
+def _approval(project, profile, *, pending=None):
     approval_path, ledger_path, pending_path, _lock_path = credentials._paths(project)
     if pending_path.exists() or pending_path.is_symlink():
+        marker = credentials._read_protected(pending_path)
+        if (pending is None or type(marker) is not dict
+                or type(marker.get("installed_at")) is not int
+                or marker != dict(pending, schema=credentials.AUDIT_SCHEMA,
+                                  status="blocked", installed_at=marker["installed_at"])):
+            _deny()
+    elif pending is not None:
         _deny()
     approved, grant = credentials._authorization(project, approval_path)
+    if pending is not None and approved != pending:
+        _deny()
+    if scope._ACTIVE.get() is not None:
+        scope.check_live(project, grant=grant)
     ledger = credentials._read_protected(ledger_path, missing_ok=True)
     credentials._check_revision(ledger, approved)
     credentials._quiet(project)
@@ -236,7 +248,24 @@ def _authorization(project, profile, authority_key, *, now=None):
 def _state_paths(project):
     base = credentials.AUTH_ROOT / "https-receipts"
     digest = hashlib.sha256(str(project.path).encode()).hexdigest()
-    return base, digest + ".credential-ledger.json", digest + ".operation.json"
+    return base / digest, digest + ".credential-ledger.json", digest + ".operation.json"
+
+
+def _check_receipt_layout(project):
+    directory, ledger, operation = _state_paths(project)
+    credentials._private_directory(directory.parent)
+    credentials._private_directory(directory)
+    names = (ledger, operation, operation + ".lock")
+    for name in names:
+        try:
+            (directory.parent / name).lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            _deny()
+    if any(entry.name not in names for entry in directory.iterdir()):
+        _deny()
+    return directory, ledger, operation
 
 
 def _raw_state(project):
@@ -412,13 +441,14 @@ def _identity(private_identity, profile):
         _deny()
 
 
-def _current(project, profile, authority_key, authorization):
+def _current(project, profile, authority_key, authorization, *, pending=None):
     """Fresh live local authority, issuer grant, owner and signer check."""
     latest = _profile(project)
     if latest != {key: value for key, value in profile.items()
                   if key not in ("credential_id", "policy_sha256")}:
         _deny()
-    local_id, selected = _approval(project, latest)
+    local_id, selected = (_approval(project, latest) if pending is None else
+                          _approval(project, latest, pending=pending))
     if (local_id != profile["authorization_id"]
             or selected["credential_id"] != profile["credential_id"]
             or selected["policy_sha256"] != profile["policy_sha256"]):
@@ -429,6 +459,13 @@ def _current(project, profile, authority_key, authorization):
     current = _authorization(project, profile, key)
     if current != authorization:
         _deny()
+    scope.check_live(project, profile=profile, authorization=current)
+
+
+def _current_locked(project, profile, authorization):
+    # Every authority publisher must share this provision lock. Never keep
+    # it over HTTPS; repeat full live authority checks at durable boundaries.
+    _current(project, profile, _authority_key(profile), authorization)
 
 
 def _native(admission):
@@ -524,9 +561,13 @@ def _sync(project, profile, authorization):
     the ledger must already equal the next state. No inference from a
     partial/mismatched legacy operation is allowed.
     """
+    _current_locked(project, profile, authorization)
     raw = _raw_state(project)
     op = _operation(project)
+    selected = scope.check_live(project, request_id=op["request"]["request_id"] if op else None)
     if op is None:
+        if selected["operation"] != "receive":
+            _deny()
         if raw is not None and raw["requests"]:
             _deny()
     else:
@@ -539,6 +580,7 @@ def _sync(project, profile, authorization):
         if raw != op["ledger"]:
             if (not same_authority or _digest(raw) != op["before_sha256"]):
                 _deny()
+            _current_locked(project, profile, authorization)
             _persist_state(project, op["ledger"])
             raw = op["ledger"]
     state = (cd.advance_authorization(raw, authorization) if raw is not None
@@ -559,7 +601,9 @@ def _commit(project, profile, authorization, raw, state, request, metadata,
     # Bound the snapshot before any write; neither file may become unreadable.
     if len(canonical(state)) + 1 > 65536 or len(canonical(record)) + 1 > 131072:
         _deny()
+    _current_locked(project, profile, authorization)
     _write_record(project, record)
+    _current_locked(project, profile, authorization)
     _persist_state(project, state)
     return record
 
@@ -568,16 +612,10 @@ def _commit(project, profile, authorization, raw, state, request, metadata,
 def _receiver_lock(project):
     # Separate from installer lock: serializes receipt recovery, cancellation
     # and delivery across network and installer boundaries without deadlock.
-    directory, _, name = _state_paths(project)
-    credentials._check_root_directory(directory)
-    fd = os.open(directory / (name + ".lock"),
-                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        credentials._check_lock_info(os.fstat(fd))
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    directory, _, name = _check_receipt_layout(project)
+    with credentials._existing_lock(directory / (name + ".lock")):
+        _check_receipt_layout(project)
         yield
-    finally:
-        os.close(fd)
 
 
 def _serialized(function):
@@ -588,12 +626,14 @@ def _serialized(function):
         project = Project(Path(project_root))
         if str(project.path) != str(Path(project_root)):
             _deny()
-        with _receiver_lock(project):
-            try:
+        operation = {"receive_and_install": "receive", "cancel_pending": "cancel",
+                     "recover_acknowledgement": "recover"}[function.__name__]
+        try:
+            with scope.selected(project, operation, request_id=kwargs.get("request_id")), _receiver_lock(project):
                 return function(project_root, private_identity=private_identity,
                                 admission=admission, **kwargs)
-            except (cd.CredentialProtocolError, OSError, ValueError, TypeError, KeyError):
-                _deny()
+        except (cd.CredentialProtocolError, OSError, ValueError, TypeError, KeyError):
+            _deny()
     return run
 
 
@@ -646,6 +686,7 @@ def _acknowledge(project, binding, key, auth, private_identity, request_id, tran
     if op["phase"] == "installed":
         _assert_installed_bytes(project, binding)
     _current(project, binding, key, auth)
+    scope.check_live(project, request_id=request_id)
     request, payload = op["request"], op["ack_payload"]
     if not op["acknowledged"]:
         if op["phase"] == "installed":
@@ -665,9 +706,12 @@ def _acknowledge(project, binding, key, auth, private_identity, request_id, tran
                 payload_to_send = dict(payload, created_at=now, expires_at=now + 60)
                 op = dict(op, send_payload=payload_to_send)
                 with credentials._locked(project):
+                    _current_locked(project, binding, auth)
                     _write_record(project, op)
             prepared = cd.prepare_cancel(binding["https_origin"] + CANCEL_PATH,
                 payload_to_send, request, private_identity)
+        with credentials._locked(project):
+            _current_locked(project, binding, auth)
         if _post(binding, prepared, expected_status=204, transport=transport) != b"":
             _deny()
         _current(project, binding, key, auth)
@@ -677,6 +721,7 @@ def _acknowledge(project, binding, key, auth, private_identity, request_id, tran
             _, _, latest = _sync(project, binding, auth)
             if latest != op:
                 _deny()
+            _current_locked(project, binding, auth)
             _write_record(project, dict(op, acknowledged=True))
     return {"schema": payload["schema"], "status": op["phase"],
             "request_id": request_id,
@@ -736,7 +781,10 @@ def receive_and_install(project_root, *, private_identity, admission,
     try:
         signed = cd.prepare_request(
             profile["https_origin"] + PATH, request, auth, private_identity)
+        with credentials._locked(project):
+            _current_locked(project, binding, auth)
         raw = _post(profile, signed, expected_status=200, transport=transport)
+        _current(project, binding, key, auth)
         token, metadata = _delivery(raw, request, auth, key)
         _save_delivered(project, binding, auth, request, metadata)
         _current(project, binding, key, auth)
@@ -752,7 +800,9 @@ def receive_and_install(project_root, *, private_identity, admission,
             finally:
                 os.close(writer)
             installed = credentials.install_from_fd(
-                project.path, reader, expected_authorization_id=identifier)
+                project.path, reader, expected_authorization_id=identifier,
+                check_current=lambda pending=None: _current(
+                    project, binding, key, auth, pending=pending))
         finally:
             os.close(reader)
         if (type(installed) is not dict or installed.get("status") != "installed"
@@ -811,6 +861,7 @@ def cancel_pending(project_root, *, private_identity, admission,
         if operation is None or operation["phase"] not in ("pending", "delivered"):
             _deny()
         request = operation["request"]
+        scope.check_live(project, request_id=request["request_id"])
         try:
             if (request["authorization_id"] != auth["authorization_id"]
                     or request["authorization_revision"] != auth["revision"]
