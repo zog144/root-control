@@ -26,6 +26,14 @@ MIGRATION_JOURNALS = Path("/state/host-install/issuer-record-migrations")
 MIGRATION_KIND = "zog-issuer-record-migration-v1"
 MIGRATION_BINDING_SCHEMA = "zog-issuer-receiver-migration-binding-v1"
 VERIFIER_BLOB = "9ae99cc759419b578d7c8563bb03af2f2638cca7"
+VERIFIER_SHA256 = "6116807c52d29dec5059928d7058aba7d3e65224dd9b2c0f35e54ed943604f4c"
+SUCCESSOR_VERIFIER = Path("/usr/libexec/zog/verify_issuer_receiver_successor_capsule.py")
+SUCCESSOR_VERIFIER_BLOB = "b70444e4cd5659254ae1d970be79b25a2a661ca9"
+SUCCESSOR_VERIFIER_SHA256 = "a1d733a863456fe46e3091389c26352fccf53064767a96bf3a0cb0172a37d748"
+SUCCESSOR_SOURCE = "dc5838514ec4c35ebd6681ab593230e2e983eb3f"
+SUCCESSOR_DIAGNOSTIC_MANIFEST = "5c68189924a7a16b7f25f2e692a3036d7c5c68205d630f6420ffa358b115194c"
+SUCCESSOR_SENTINEL = "7eff4bcfa4e1285e8cd8ec1e9eb813d70292a751f9aee6d0f33c979ceb2ed0fc"
+SUCCESSOR_TRAP = "bc5e9d479eff8d4a477845e962ccedf2c1528d069c082bbb82af45ea6b92171d"
 DMSETUP = "/usr/sbin/dmsetup"
 READELF = "/usr/bin/readelf"
 SCHEMA = "zog-issuer-receiver-launch-approval-v1"
@@ -211,20 +219,52 @@ def mount_identity(fd, approved):
     return (m["id"], st.st_dev, st.st_ino)
 
 
+def verifier_selection(approved):
+    """The external approval selects one reviewed verifier, never a fallback."""
+    selected = approved["verifier_sha256"]
+    if selected == VERIFIER_SHA256:
+        return VERIFIER, VERIFIER_BLOB, False
+    if selected == SUCCESSOR_VERIFIER_SHA256:
+        return SUCCESSOR_VERIFIER, SUCCESSOR_VERIFIER_BLOB, True
+    raise Hold("independent verifier source differs")
+
+
 def verifier(raw, approved, manifest):
+    path, blob, successor = verifier_selection(approved)
     require(digest(raw) == approved["verifier_sha256"] and
             hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw,
-                         usedforsecurity=False).hexdigest() == VERIFIER_BLOB,
+                         usedforsecurity=False).hexdigest() == blob,
             "independent verifier source differs")
     require(digest(manifest) == approved["manifest_sha256"],
             "independent manifest differs")
     # The only evaluated code is the independently pinned host-install
     # verifier, in this already trusted OS interpreter. No target import.
-    namespace = {"__name__": "_pinned_capsule_verifier", "__file__": str(VERIFIER)}
-    exec(compile(raw, str(VERIFIER), "exec"), namespace)
+    namespace = {"__name__": "_pinned_capsule_verifier", "__file__": str(path)}
+    exec(compile(raw, str(path), "exec"), namespace)
     report = namespace["verify"](str(CAPSULE), manifest, approved["manifest_sha256"])
     validate_report(report, manifest, approved)
+    if successor:
+        validate_successor_report(report, manifest)
     return report
+
+
+def validate_successor_report(report, manifest):
+    value = json.loads(manifest, object_pairs_hook=unique)
+    require(value["schema"] == report["schema"] == CAPSULE_V2
+            and value["source_revisions"]["root-control"] == SUCCESSOR_SOURCE
+            and report["wheel_count"] == 25
+            and report["installed_member_count"] == 2907
+            and report["noninstalled_member_count"] == 1,
+            "unexpected successor verifier report")
+
+
+def reject_successor_diagnostic(manifest):
+    """Diagnostic bytes may be verified offline but never launched."""
+    value = json.loads(manifest, object_pairs_hook=unique)
+    require(digest(manifest) != SUCCESSOR_DIAGNOSTIC_MANIFEST
+            and all(row.get("sha256") not in (SUCCESSOR_SENTINEL, SUCCESSOR_TRAP)
+                    for name, row in value["files"].items() if name.startswith("rootfs/")),
+            "diagnostic successor runtime cannot launch")
 
 
 def validate_report(report, manifest, approved):
@@ -650,8 +690,12 @@ def main():
             and sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
             and len(sys.argv) == 1, "trusted root isolated launcher required")
     selected = approval(read_protected(APPROVAL, 16384, private=True))
-    raw = read_protected(VERIFIER, 1024 * 1024)
+    path, _, successor = verifier_selection(selected)
+    raw = read_protected(path, 1024 * 1024)
     manifest = read_protected(MANIFEST, 64 * 1024 * 1024)
+    require(digest(manifest) == selected["manifest_sha256"], "independent manifest differs")
+    if successor:
+        reject_successor_diagnostic(manifest)
     private_namespaces()
     fd = open_dir(CAPSULE)
     try:

@@ -201,3 +201,44 @@ passed 34 verifier and 56 original receiver tests per Python version,
 optional private full capsule fixture skipped. This pin is diagnostic only;
 new #55 first-party wheel bytes, native binary provenance, authenticated
 signer, exact immutable runtime and operation dispatch remain HOLD.
+
+
+## 2026-12-02 — #54/#55 separately pinned successor verifier
+
+Host-install PR63 0f5a5d6b3f6b51adad3d5e7f0255419c713a5b94,
+standalone verifier b70444e4cd5659254ae1d970be79b25a2a661ca9
+(SHA256 a1d733a863456fe46e3091389c26352fccf53064767a96bf3a0cb0172a37d748).
+Root-control independently matched all five critical files directly from
+dc5838514ec4c35ebd6681ab593230e2e983eb3f to the verifier and release-build
+c73ca506 measured source-to-wheel review. Exact host-install final CI
+46951764553 passed 3 tests + 1 private ZIP skip per Python version; the
+separate actual 25-wheel audit is host-install's evidence, not a repeated
+root-control private artifact audit. Exact root wheel 1a03a880... remains
+the packed dc583851 source. The outer launcher pin update changes only
+tools/tests/workflow/docs, not packed receiver code.
+
+The unchanged seven-field outer approval selects verifier SHA256 explicitly.
+Historical verifier 6116807c... / 9ae99cc7 remains at its original fixed
+path for original source only; successor SHA above selects separate trusted
+/usr/libexec/zog/verify_issuer_receiver_successor_capsule.py. No fallback,
+no automatic reinterpretation of an earlier approval. Both SHA256 and Git
+blob are required. The successor exact verifier binds six source revisions,
+25 original archives, descriptor/resolution digests, five critical files,
+the retained exact jmespath relocation and closed v2 report. Launcher
+independently checks the common report ABI and successor v2/source/counts
+(25 wheels, 2907 installed files, one noninstalled member); all execution
+and activation claims must be false. Historical verifier refuses successor
+source, successor refuses v1 and predecessor. Dedicated tests check exact
+source, verifier selection and refusal. No real native interpreter test.
+
+Diagnostic manifest 5c68189924a7a16b7f25f2e692a3036d7c5c68205d630f6420ffa358b115194c
+is NOT a native approval. Launch main rejects that manifest and any
+rootfs file carrying either diagnostic sentinel or trap digest before
+mount/target execution; offline pre-import verification remains possible.
+The check is an additional refusal, not a substitute for authenticated
+CPython 3.12.16/stdlib/loader/NSS/CA and four ELF provenance, closed
+native manifest and verity/same-object proof, independently approved
+offline signer, external runtime and operation approval. Release owner
+must decide signing authority; no signer generated or approval issued.
+Production dispatch stays disabled. Installer must stage the exact
+successor verifier at the new trusted OS path only after joint selection.

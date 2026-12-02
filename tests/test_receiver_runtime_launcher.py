@@ -137,12 +137,14 @@ def test_main_orders_custody_checks_before_exec(tmp_path, monkeypatch):
         monkeypatch.setattr(os, name, lambda: 0)
     monkeypatch.setattr(v, "sys", SimpleNamespace(argv=["launcher"],
         flags=SimpleNamespace(isolated=True, no_site=True, dont_write_bytecode=True)))
+    selected_approval = dict(selected(), verifier_sha256=v.VERIFIER_SHA256,
+                             manifest_sha256=v.digest(b"fixture"))
     monkeypatch.setattr(v, "read_protected", lambda path, *a, **k:
-        v.canonical(selected()) if path == v.APPROVAL else b"fixture")
+        v.canonical(selected_approval) if path == v.APPROVAL else b"fixture")
     monkeypatch.setattr(v, "private_namespaces", lambda: events.append("private"))
     monkeypatch.setattr(v, "open_dir", lambda p: os.open(p, os.O_RDONLY | os.O_DIRECTORY))
     monkeypatch.setattr(v, "mount_identity", lambda *a: events.append("mount") or (1, 2, 3))
-    monkeypatch.setattr(v, "verifier", lambda *a: events.append("verify") or {"manifest_sha256": HASH})
+    monkeypatch.setattr(v, "verifier", lambda *a: events.append("verify") or {"manifest_sha256": selected_approval["manifest_sha256"]})
     monkeypatch.setattr(v, "inspect_elf", lambda *a: events.append("elf"))
     monkeypatch.setattr(v, "restrict_and_exec", lambda fd: events.append("exec"))
     v.main()
@@ -191,3 +193,33 @@ def test_closed_report_matches_exact_manifest_and_counts(schema):
     else:
         with pytest.raises(v.Hold):
             v.validate_report(dict(report,noninstalled_member_count=1),raw,approved)
+
+
+def test_explicit_verifier_selection_and_successor_report():
+    assert v.verifier_selection(dict(verifier_sha256=v.VERIFIER_SHA256)) == (
+        v.VERIFIER, v.VERIFIER_BLOB, False)
+    assert v.verifier_selection(dict(verifier_sha256=v.SUCCESSOR_VERIFIER_SHA256)) == (
+        v.SUCCESSOR_VERIFIER, v.SUCCESSOR_VERIFIER_BLOB, True)
+    with pytest.raises(v.Hold, match="verifier source differs"):
+        v.verifier_selection(dict(verifier_sha256=HASH))
+    manifest = v.canonical(dict(schema=v.CAPSULE_V2,
+        source_revisions={"root-control":v.SUCCESSOR_SOURCE}))
+    report = dict(schema=v.CAPSULE_V2,wheel_count=25,installed_member_count=2907,
+                  noninstalled_member_count=1)
+    v.validate_successor_report(report,manifest)
+    for change in ({"schema":v.CAPSULE_SCHEMA},{"wheel_count":24},
+                   {"installed_member_count":2908},{"noninstalled_member_count":0}):
+        with pytest.raises(v.Hold):
+            v.validate_successor_report(dict(report,**change),manifest)
+    with pytest.raises(v.Hold):
+        v.validate_successor_report(report,v.canonical(dict(schema=v.CAPSULE_V2,
+            source_revisions={"root-control":"7cea07336aacee09449597ac208ba5207ed2e51f"})))
+
+
+@pytest.mark.parametrize("sentinel", [v.SUCCESSOR_SENTINEL,v.SUCCESSOR_TRAP])
+def test_successor_diagnostic_cannot_enter_native_runtime(sentinel):
+    manifest=v.canonical(dict(files={"rootfs/usr/bin/python3.12":{"sha256":sentinel}}))
+    with pytest.raises(v.Hold,match="diagnostic successor runtime"):
+        v.reject_successor_diagnostic(manifest)
+    v.reject_successor_diagnostic(v.canonical(dict(files={"rootfs/usr/bin/python3.12":
+                                                           {"sha256":HASH}})))

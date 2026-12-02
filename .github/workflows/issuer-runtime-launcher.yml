@@ -55,6 +55,12 @@ jobs:
           ref: 7cea07336aacee09449597ac208ba5207ed2e51f
           path: companions/root-control-cross-host
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-install
+          ref: 0f5a5d6b3f6b51adad3d5e7f0255419c713a5b94
+          path: companions/host-install-successor
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -67,6 +73,9 @@ jobs:
           test "$(git -C companions/host-identify rev-parse HEAD)" = 4a176373ff4cb47a66a8ab1b5fd3d6ff01ff2a3b
           test "$(git -C companions/host-install-migration rev-parse HEAD)" = 9bcdf1e3745ca40fa94adf4ab4b8fb3c79212d0e
           test "$(git -C companions/root-control-cross-host rev-parse HEAD)" = 7cea07336aacee09449597ac208ba5207ed2e51f
+          test "$(git -C companions/host-install-successor rev-parse HEAD)" = 0f5a5d6b3f6b51adad3d5e7f0255419c713a5b94
+          test "$(git hash-object companions/host-install-successor/tools/verify_issuer_receiver_successor_capsule.py)" = b70444e4cd5659254ae1d970be79b25a2a661ca9
+          echo 'a1d733a863456fe46e3091389c26352fccf53064767a96bf3a0cb0172a37d748  companions/host-install-successor/tools/verify_issuer_receiver_successor_capsule.py' | sha256sum -c -
           grep -Fx 'LIVE_NETWORK_ACTIVATION = False' src/zog/root_control/issuer_https_receiver.py
           python -m py_compile tools/launch_issuer_receiver_runtime.py
       - name: Test source gates only

@@ -49,6 +49,41 @@ def test_actual_pinned_verifier_report_through_launcher(relocate, monkeypatch):
         assert report["production_activation_authorized"] is False
 
 
+def test_exact_successor_verifier_selection_through_launcher(monkeypatch):
+    path=ROOT/"companions/host-install-successor/tools/verify_issuer_receiver_successor_capsule.py"
+    raw=path.read_bytes()
+    successor=load("selected_successor_verifier",path)
+    assert v.digest(raw)==v.SUCCESSOR_VERIFIER_SHA256
+    for relative,expected in successor.CRITICAL.items():
+        assert v.digest((ROOT/"src"/relative).read_bytes())==expected
+    assert len(successor.EXACT_WHEEL_SHA256)==25
+    assert successor.SOURCE["root-control"]==v.SUCCESSOR_SOURCE
+    monkeypatch.setattr(v,"CAPSULE",Path("/must-not-open"))
+    manifest=dict(schema=v.CAPSULE_V2,source_revisions=successor.SOURCE,
+        dependency_resolution_sha256=successor.EXACT_RESOLUTION_SHA256,
+        relocation_receipt_sha256=v.RELOCATION_RECEIPT,
+        interpreter=successor.INTERPRETER,import_paths=v.PATHS,wheels=[],files={})
+    for change in ({"source_revisions":{"root-control":"7cea0733"}},
+                   {"dependency_resolution_sha256":"0"*64},{"schema":v.CAPSULE_SCHEMA}):
+        changed=dict(manifest,**change)
+        if changed["schema"]==v.CAPSULE_SCHEMA:changed.pop("relocation_receipt_sha256")
+        data=v.canonical(changed)
+        with pytest.raises(ValueError,match="selection differs"):
+            v.verifier(raw,dict(verifier_sha256=v.SUCCESSOR_VERIFIER_SHA256,
+                               manifest_sha256=v.digest(data)),data)
+    data=v.canonical(manifest)
+    with pytest.raises(v.Hold,match="verifier source differs"):
+        v.verifier(raw,dict(verifier_sha256=v.VERIFIER_SHA256,
+                            manifest_sha256=v.digest(data)),data)
+    old=(ROOT/"companions/host-install/tools/verify_issuer_receiver_capsule.py").read_bytes()
+    with pytest.raises(v.Hold,match="verifier source differs"):
+        v.verifier(old,dict(verifier_sha256=v.SUCCESSOR_VERIFIER_SHA256,
+                            manifest_sha256=v.digest(data)),data)
+    with pytest.raises(ValueError,match="selection differs"):
+        v.verifier(old,dict(verifier_sha256=v.VERIFIER_SHA256,
+                            manifest_sha256=v.digest(data)),data)
+
+
 @pytest.fixture
 def migrated(target, monkeypatch):
     t = target
