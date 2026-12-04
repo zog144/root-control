@@ -56,7 +56,9 @@ def test_actual_peer_and_socket_substitution(private):
     address=str(private/"original.sock")
     server.bind(address);server.listen(1);server.settimeout(5)
     env=dict(os.environ,INVOCATION_ID=uuid.uuid4().hex)
-    child=subprocess.Popen([sys.executable,"-I","-B","-c",
+    # Runner toolcache is runner-owned; the source check correctly refuses it.
+    executable=str(Path("/usr/bin/python3").resolve())
+    child=subprocess.Popen([executable,"-I","-B","-c",
         "import socket,sys; s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET);"
         "s.connect(sys.argv[1]); s.recv(1)",address],env=env)
     try:
