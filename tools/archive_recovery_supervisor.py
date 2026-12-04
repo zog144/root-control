@@ -147,7 +147,10 @@ def proc_identity(pid):
             os.close(named)
     finally:
         os.close(fd)
-    result = dict(pid=pid, starttime=first, executable=exe, executable_sha256=exe_sha,
+    inv=[v.split(b"=",1)[1].decode("ascii") for v in (base/"environ").read_bytes().split(b"\0")
+         if v.startswith(b"INVOCATION_ID=")]
+    need(len(inv)==1 and re.fullmatch("[0-9a-f]{32}",inv[0]), "missing manager invocation identity")
+    result = dict(pid=pid, starttime=first, invocation_id=inv[0], executable=exe, executable_sha256=exe_sha,
                   uid=[int(x) for x in status["Uid"].split()],
                   gid=[int(x) for x in status["Gid"].split()],
                   cgroup=(base/"cgroup").read_text(),
@@ -164,7 +167,7 @@ class Peer:
     owner must also exclude socket transfer/other peer writers for its life.
     """
     def __init__(self, sock, expected, *, approved_sha256):
-        exact(expected,"process socket_identity")
+        exact(expected,"process socket_identity app_source_sha256")
         need(digest(expected)==approved_sha256, "unapproved original peer")
         self.sock=sock
         self.expected=json.loads(canonical(expected))
@@ -202,7 +205,10 @@ class OriginalChannel:
         self.channel,self.peer=channel,peer
         peer.check()
         p=peer.expected["process"]
-        need(channel.peer==dict(pid=p["pid"],uid=p["uid"][1],gid=p["gid"][1]),
+        need(channel.peer==dict(pid=p["pid"],uid=p["uid"][1],gid=p["gid"][1])
+             and channel.policy["boot_id"]==p["boot_id"]
+             and channel.policy["invocation_id"].replace("-","")==p["invocation_id"]
+             and channel.policy["app_source_sha256"]==peer.expected["app_source_sha256"],
              "channel peer differs")
     def dispatch_once(self,fd):
         self.peer.check()
@@ -214,6 +220,32 @@ class OriginalChannel:
         result=self.channel.retain(now=now)
         self.peer.check()
         return result
+    def close(self):
+        self.peer.close()
+
+
+def original_channel(owner, sock, *, peer_selection, peer_sha256,
+                     policy, transfer, request, signed_delivery):
+    """Construct only at original delivery, under trusted owner selection.
+
+    The exact installer original-time adapter performs one dispatch fence
+    and original receipt pin. Override its socket guard at every internal
+    boundary, not just a final post-publication assertion.
+    """
+    from zog.host_install.archive_original_receipt_pin import OriginalPublicationChannel
+    peer=Peer(sock,peer_selection,approved_sha256=peer_sha256)
+    try:
+        class BoundChannel(OriginalPublicationChannel):
+            def _verify_socket(self):
+                peer.check()
+                super()._verify_socket()
+                peer.check()
+        channel=BoundChannel(owner,sock,policy=policy,transfer=transfer,
+                              request=request,signed_delivery=signed_delivery)
+        return OriginalChannel(channel,peer)
+    except BaseException:
+        peer.close()
+        raise
 
 
 def backing(path, expected, *, held=None):
@@ -352,7 +384,7 @@ def recover_selected(selected, approved_sha256):
     pnow=proc_identity(os.getpid())
     expected=g["process"]
     need(all(pnow[k]==expected[k] for k in ("pid","starttime","boot_id","executable",
-             "executable_sha256","cmdline_sha256","cgroup"))
+             "executable_sha256","cmdline_sha256","cgroup","invocation_id"))
          and pnow["uid"]==pnow["gid"]==[0,0,0,0]
          and expected["invocation_id"]==os.environ.get("INVOCATION_ID"),
          "wrong selected process")
