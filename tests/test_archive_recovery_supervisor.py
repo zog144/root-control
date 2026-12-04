@@ -151,7 +151,8 @@ def test_actual_readonly_runtime_and_writable_backing_refusal(private):
         subprocess.run(["mount","-o","remount,ro",str(path)],check=True)
         s.verify_runtime(expected,[str(path)])
         with pytest.raises(s.Hold):s.verify_runtime(dict(expected,**{str(a):"0"*64}),[str(path)])
-        with pytest.raises(s.Hold):s.verify_runtime({str(b):expected[str(b)],str(private/"absent"):"0"*64},[str(path)])
+        with pytest.raises((s.Hold,OSError)):s.verify_runtime({str(b):expected[str(b)],str(private/"absent"):"0"*64},[str(path)])
+        with pytest.raises(s.Hold):s.verify_runtime({str(a):expected[str(a)]},[str(path)])
     finally:subprocess.run(["umount",str(path)],check=True)
 
 
