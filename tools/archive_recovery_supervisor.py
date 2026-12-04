@@ -106,11 +106,11 @@ def read_file(path, *, limit=16*1024*1024, private=False, readonly=False):
     fd = open_path(path)
     try:
         before = os.fstat(fd)
-        need(0 < before.st_size <= limit, "selected file size differs")
+        need(0 <= before.st_size <= limit, "selected file size differs")
         if private:
             need(stat.S_IMODE(before.st_mode) == 0o600, "selection not private")
         if readonly:
-            need(os.fstatvfs(fd).f_flag & os.ST_RDONLY, "runtime is writable")
+            _immutable_mount(fd)
         raw = os.pread(fd, before.st_size+1, 0)
         named = open_path(path)
         try:
@@ -222,7 +222,7 @@ def backing(path, expected, *, held=None):
     This is local backing evidence, not independent cloud-volume identity
     or anti-rollback proof. The owner must approve it for this boot.
     """
-    exact(expected,"identity mount_root source fstype major_minor boot_id")
+    exact(expected,"identity mount_id mount_root source fstype major_minor boot_id")
     fd=open_path(path,directory=True)
     try:
         mid=mount_id(fd)
@@ -230,7 +230,7 @@ def backing(path, expected, *, held=None):
                  if line.split()[0]==str(mid)]
         need(len(matches)==1,"selected backing missing")
         row=matches[0]; sep=row.index("-")
-        actual=dict(identity=identity(fd),mount_root=row[3],source=row[sep+2],
+        actual=dict(identity=identity(fd),mount_id=mid,mount_root=row[3],source=row[sep+2],
                     fstype=row[sep+1],major_minor=row[2],
                     boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
         need(actual==expected,"STATE backing differs")
@@ -239,6 +239,17 @@ def backing(path, expected, *, held=None):
         return mid
     finally:
         os.close(fd)
+
+
+def _immutable_mount(fd):
+    mid=mount_id(fd)
+    matches=[line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()
+             if line.split()[0]==str(mid)]
+    need(len(matches)==1,"runtime mount missing")
+    row=matches[0]; sep=row.index("-")
+    # A read-only bind of a writable backing is not an immutable runtime.
+    need("ro" in row[5].split(",") and "ro" in row[sep+3].split(",")
+         and os.fstatvfs(fd).f_flag & os.ST_RDONLY,"runtime backing is writable")
 
 
 def verify_runtime(runtime, roots):
@@ -258,7 +269,7 @@ def verify_runtime(runtime, roots):
         fd=open_path(root,directory=True)
         try:
             mid=mount_id(fd)
-            need(os.fstatvfs(fd).f_flag & os.ST_RDONLY,"runtime root writable")
+            _immutable_mount(fd)
             for base,dirs,files in os.walk(root,followlinks=False):
                 for name in dirs+files:
                     path=str(Path(base)/name)
@@ -268,6 +279,8 @@ def verify_runtime(runtime, roots):
                     finally:
                         os.close(child)
                     if name in files:
+                        need(name not in ("sitecustomize.py","usercustomize.py") and not name.endswith((".pth",".pyc",".pyo")),
+                             "unapproved import startup/cache file")
                         observed.add(path)
         finally:
             os.close(fd)
@@ -306,7 +319,9 @@ def harden():
     try:
         for name in ("clone","clone3","fork","vfork","execve","execveat","ptrace",
                      "process_vm_readv","process_vm_writev","mount","umount2","setns","unshare",
-                     "bpf","open_by_handle_at","pidfd_getfd","io_uring_setup"):
+                     "bpf","open_by_handle_at","pidfd_getfd","io_uring_setup",
+                     "socket","socketpair","connect","accept","accept4","listen","bind",
+                     "sendmsg","recvmsg"):
             nr=sec.seccomp_syscall_resolve_name(name.encode())
             need(nr>=0 and sec.seccomp_rule_add(ctx,0x00050000|errno.EPERM,nr,0)==0,
                  "cannot install syscall refusal")
@@ -331,11 +346,22 @@ def recover_selected(selected, approved_sha256):
     The manager/Host owner independently selects this exact process and
     approval from outside application storage. No caller-supplied callback.
     """
-    exact(selected,"schema grant runtime_roots unit backing owner_pin state_pin signer_pin public_key policy authority request signed_delivery")
+    exact(selected,"schema grant runtime_roots unit backing owner_pin state_pin signer_pin public_key policy authority authority_file policy_file request signed_delivery")
     need(selected["schema"]==SCHEMA and digest(selected)==approved_sha256,"supervisor selection differs")
     g=selected["grant"]
-    need(g["process"]["pid"]==os.getpid(),"wrong selected process")
+    pnow=proc_identity(os.getpid())
+    expected=g["process"]
+    need(all(pnow[k]==expected[k] for k in ("pid","starttime","boot_id","executable",
+             "executable_sha256","cmdline_sha256","cgroup"))
+         and pnow["uid"]==pnow["gid"]==[0,0,0,0]
+         and expected["invocation_id"]==os.environ.get("INVOCATION_ID"),
+         "wrong selected process")
     need(file_hash(selected["unit"])==g["unit_sha256"],"selected unit differs")
+    def authority_files():
+        need(read_file(selected["authority_file"],private=True)==canonical(selected["authority"]["signed_authorization"])
+             and read_file(selected["policy_file"],private=True)==canonical(selected["policy"]),
+             "current authority or policy replaced")
+    authority_files()
     need(sys.flags.isolated and sys.dont_write_bytecode and sys.flags.no_site,
          "trusted bootstrap flags required")
     verify_runtime(g["runtime"],selected["runtime_roots"])
@@ -361,11 +387,17 @@ def recover_selected(selected, approved_sha256):
     pub=bytes.fromhex(selected["public_key"])
     need(len(pub)==32 and hashlib.sha256(pub).hexdigest()==g["public_key_sha256"],"foreign public key")
     p=selected["state_pin"]; sp=selected["signer_pin"]
-    need(p["state"]==sp["state"] and p["backend"]==sp["backend"],"foreign STATE")
+    need(p["state"]==sp["state"] and p["backend"]==sp["backend"]
+         and selected["policy"]["boot_id"]==expected["boot_id"],"foreign STATE or boot")
+    # The signer itself checks actual held key-derived public identity before
+    # producing a reservation or ACK; do not read the seed in the supervisor.
     def current():
         actual, approval=load_selection()
         need(approval==approved_sha256 and actual==selected,"live selection replaced")
         role.verify_role(g,digest(g))
+        need(file_hash(selected["unit"])==g["unit_sha256"],"selected unit changed")
+        authority_files()
+        verify_loaded(g["runtime"])
         backing(p["state"],selected["backing"])
     current()
     auth=dict(selected["authority"])
