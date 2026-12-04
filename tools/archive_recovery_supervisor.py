@@ -379,7 +379,7 @@ MANAGER_KEYS=("Id","MainPID","InvocationID","ControlGroup","FragmentPath",
               "ProtectSystem","ReadWritePaths","LoadState")
 
 
-def verify_manager(unit,process,selected,systemctl_sha256):
+def verify_manager(unit,process,selected,systemctl_sha256,state_path):
     """Actual manager readback before key access, never a caller-written PID.
 
     The independently approved grant pins the stable effective unit properties
@@ -406,7 +406,8 @@ def verify_manager(unit,process,selected,systemctl_sha256):
          and values["User"]==values["Group"]=="root"
          and values["PrivateMounts"]==values["PrivateNetwork"]==values["NoNewPrivileges"]=="yes"
          and values["CapabilityBoundingSet"]=="cap_dac_override"
-         and values["ProtectSystem"]=="strict" and values["LoadState"]=="loaded",
+         and values["ProtectSystem"]=="strict" and values["LoadState"]=="loaded"
+         and values["ReadWritePaths"].split()==[state_path],
          "effective manager selection differs")
     return True
 
@@ -427,7 +428,7 @@ def recover_selected(selected, approved_sha256):
     The manager/Host owner independently selects this exact process and
     approval from outside application storage. No caller-supplied callback.
     """
-    exact(selected,"schema grant runtime_roots unit manager systemctl_sha256 backing owner_pin state_pin signer_pin public_key policy authority authority_file policy_file request signed_delivery")
+    exact(selected,"schema grant runtime_roots unit manager systemctl_sha256 backing owner_pin state_pin signer_pin public_key policy authority authority_file policy_file request_file delivery_file")
     need(selected["schema"]==SCHEMA and digest(selected)==approved_sha256,"supervisor selection differs")
     protect_memory()
     g=selected["grant"]
@@ -439,7 +440,8 @@ def recover_selected(selected, approved_sha256):
          and expected["invocation_id"]==os.environ.get("INVOCATION_ID"),
          "wrong selected process")
     need(file_hash(selected["unit"])==g["unit_sha256"],"selected unit differs")
-    verify_manager(selected["unit"],expected,selected["manager"],selected["systemctl_sha256"])
+    verify_manager(selected["unit"],expected,selected["manager"],selected["systemctl_sha256"],
+                   selected["state_pin"]["state"])
     def authority_files():
         need(read_file(selected["authority_file"],private=True)==canonical(selected["authority"]["signed_authorization"])
              and read_file(selected["policy_file"],private=True)==canonical(selected["policy"]),
@@ -483,6 +485,28 @@ def recover_selected(selected, approved_sha256):
         verify_loaded(g["runtime"])
         backing(p["state"],selected["backing"])
     current()
+    # Read the existing original envelopes only after role admission. The
+    # supervisor selection contains paths and approved digests, NOT another
+    # persisted copy of the secret delivery or a private signer seed.
+    def original_envelope(name, expected_digest):
+        path=Path(selected[name])
+        state_path=Path(p["state"])
+        need(path.is_relative_to(state_path) and path!=state_path
+             and not path.is_relative_to(Path(sp["directory"]))
+             and not path.is_relative_to(Path(p["app_lock"]).parent),
+             "original envelope outside selected protected owner STATE")
+        raw=read_file(path,private=True)
+        fd=open_path(path)
+        try:
+            need(mount_id(fd)==backing(p["state"],selected["backing"]),
+                 "original envelope backing differs")
+        finally:os.close(fd)
+        value=json.loads(raw,object_pairs_hook=unique)
+        need(canonical(value)==raw and digest(value)==expected_digest,
+             "original protected envelope differs")
+        return value
+    request=original_envelope("request_file",g["original_request_sha256"])
+    signed_delivery=original_envelope("delivery_file",g["original_delivery_sha256"])
     auth=dict(selected["authority"])
     auth["authority_public_key"]=bytes.fromhex(auth["authority_public_key"])
     auth["now"]=int(time.time())
@@ -507,7 +531,7 @@ def recover_selected(selected, approved_sha256):
     signer=signer_module.SignerJournal(sp["directory"],sp,g["signer_pin_sha256"],
                                        public_key=pub,verify_custody=custody)
     return role.run_selected(g,digest(g),jnl=j,signer=signer,policy=selected["policy"],
-              authority=auth,request=selected["request"],signed_delivery=selected["signed_delivery"])
+              authority=auth,request=request,signed_delivery=signed_delivery)
 
 
 def main():
