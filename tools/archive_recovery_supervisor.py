@@ -1,0 +1,409 @@
+"""Restricted archive recovery supervisor candidate. No native activation.
+
+Trusted OS bootstrap (Python -I -S -B) and independently approved manager
+selection are the TCB. No user-facing RPC, path selection, plugin or signer
+service. The same process invokes the installer role. This is not a proof
+of isolation from unrestricted host root.
+"""
+import ctypes
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import select
+import socket
+import stat
+import struct
+import sys
+import time
+from contextlib import contextmanager
+
+LIVE_ACTIVATION = False
+APPROVAL = Path("/etc/zog/archive-recovery/selection.json")
+APPROVAL_DIGEST = Path("/etc/zog/archive-recovery/selection.sha256")
+SCHEMA = "zog-archive-recovery-supervisor-v1"
+
+
+class Hold(ValueError):
+    pass
+
+
+def need(condition, reason="restricted archive recovery refused"):
+    if not condition:
+        raise Hold(reason)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("ascii")
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def exact(value, fields):
+    need(type(value) is dict and set(value) == set(fields.split()), "foreign selection fields")
+
+
+def sha(value):
+    need(type(value) is str and re.fullmatch("[0-9a-f]{64}", value), "invalid digest")
+
+
+def unique(items):
+    out = {}
+    for k, v in items:
+        need(k not in out, "duplicate selection field")
+        out[k] = v
+    return out
+
+
+def open_path(path, *, directory=False):
+    path = Path(path)
+    need(path.is_absolute() and ".." not in path.parts, "noncanonical path")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for i, part in enumerate(path.parts[1:]):
+            final = i == len(path.parts)-2
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            if not final or directory:
+                flags |= os.O_DIRECTORY
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            st = os.fstat(fd)
+            need(st.st_uid == st.st_gid == 0 and not st.st_mode & 0o022,
+                 "unprotected selection path")
+            need(stat.S_ISDIR(st.st_mode) if not final or directory else
+                 stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "foreign selection object")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def identity(fd):
+    s = os.fstat(fd)
+    return [s.st_dev, s.st_ino]
+
+
+def mount_id(fd):
+    rows = [s.split()[1] for s in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+            if s.startswith("mnt_id:")]
+    need(len(rows) == 1, "missing actual mount identity")
+    return int(rows[0])
+
+
+def fingerprint(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def read_file(path, *, limit=16*1024*1024, private=False, readonly=False):
+    fd = open_path(path)
+    try:
+        before = os.fstat(fd)
+        need(0 < before.st_size <= limit, "selected file size differs")
+        if private:
+            need(stat.S_IMODE(before.st_mode) == 0o600, "selection not private")
+        if readonly:
+            need(os.fstatvfs(fd).f_flag & os.ST_RDONLY, "runtime is writable")
+        raw = os.pread(fd, before.st_size+1, 0)
+        named = open_path(path)
+        try:
+            need(len(raw) == before.st_size and
+                 fingerprint(before) == fingerprint(os.fstat(fd)) == fingerprint(os.fstat(named))
+                 and mount_id(fd) == mount_id(named), "selected file replaced")
+        finally:
+            os.close(named)
+        return raw
+    finally:
+        os.close(fd)
+
+
+def file_hash(path, *, readonly=False):
+    return hashlib.sha256(read_file(path, limit=256*1024*1024, readonly=readonly)).hexdigest()
+
+
+def proc_identity(pid):
+    need(type(pid) is int and pid > 0, "invalid process")
+    base = Path("/proc") / str(pid)
+    def start():
+        return (base/"stat").read_text().rsplit(")", 1)[1].split()[19]
+    first = start()
+    status = dict(line.split(":",1) for line in (base/"status").read_text().splitlines() if ":" in line)
+    exe = os.readlink(base/"exe")
+    fd = os.open(base/"exe", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        with os.fdopen(os.dup(fd),"rb") as stream:
+            exe_sha = hashlib.file_digest(stream,"sha256").hexdigest()
+        named = open_path(exe)
+        try:
+            need(identity(fd)==identity(named), "process executable replaced")
+        finally:
+            os.close(named)
+    finally:
+        os.close(fd)
+    result = dict(pid=pid, starttime=first, executable=exe, executable_sha256=exe_sha,
+                  uid=[int(x) for x in status["Uid"].split()],
+                  gid=[int(x) for x in status["Gid"].split()],
+                  cgroup=(base/"cgroup").read_text(),
+                  cmdline_sha256=hashlib.sha256((base/"cmdline").read_bytes()).hexdigest(),
+                  boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+    need(start()==first, "process identity changed")
+    return result
+
+
+class Peer:
+    """Pin the existing connected socket, not a reconnect or claimed PID.
+
+    SO_PEERCRED identifies the connecting process. The original trusted
+    owner must also exclude socket transfer/other peer writers for its life.
+    """
+    def __init__(self, sock, expected, *, approved_sha256):
+        exact(expected,"process socket_identity")
+        need(digest(expected)==approved_sha256, "unapproved original peer")
+        self.sock=sock
+        self.expected=json.loads(canonical(expected))
+        self.owner=os.getpid()
+        self.pidfd=os.pidfd_open(expected["process"]["pid"])
+        try:
+            self.check()
+        except BaseException:
+            os.close(self.pidfd)
+            raise
+
+    def check(self):
+        need(os.getpid()==self.owner and self.sock.family==socket.AF_UNIX
+             and self.sock.type & 15 == socket.SOCK_SEQPACKET, "foreign socket")
+        need(identity(self.sock.fileno())==self.expected["socket_identity"], "socket substituted")
+        self.sock.getpeername()
+        p=self.expected["process"]
+        creds=struct.unpack("3i",self.sock.getsockopt(socket.SOL_SOCKET,socket.SO_PEERCRED,12))
+        need(creds==(p["pid"],p["uid"][1],p["gid"][1]), "kernel peer differs")
+        poll=select.poll()
+        poll.register(self.pidfd,select.POLLIN)
+        need(not poll.poll(0), "original peer exited")
+        need(proc_identity(p["pid"])==p, "original peer process differs")
+        need(not poll.poll(0), "original peer exited")
+        return True
+
+    def close(self):
+        os.close(self.pidfd)
+
+
+class OriginalChannel:
+    """Wrap original-time channel only, never create one from recovery."""
+    def __init__(self, channel, peer):
+        need(channel.sock is peer.sock, "original channel socket differs")
+        self.channel,self.peer=channel,peer
+        peer.check()
+        p=peer.expected["process"]
+        need(channel.peer==dict(pid=p["pid"],uid=p["uid"][1],gid=p["gid"][1]),
+             "channel peer differs")
+    def dispatch_once(self,fd):
+        self.peer.check()
+        result=self.channel.dispatch_once(fd)
+        self.peer.check()
+        return result
+    def retain(self,*,now):
+        self.peer.check()
+        result=self.channel.retain(now=now)
+        self.peer.check()
+        return result
+
+
+def backing(path, expected, *, held=None):
+    """Compare actual selected mount source/root/fs and same named inode.
+
+    This is local backing evidence, not independent cloud-volume identity
+    or anti-rollback proof. The owner must approve it for this boot.
+    """
+    exact(expected,"identity mount_root source fstype major_minor boot_id")
+    fd=open_path(path,directory=True)
+    try:
+        mid=mount_id(fd)
+        matches=[line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()
+                 if line.split()[0]==str(mid)]
+        need(len(matches)==1,"selected backing missing")
+        row=matches[0]; sep=row.index("-")
+        actual=dict(identity=identity(fd),mount_root=row[3],source=row[sep+2],
+                    fstype=row[sep+1],major_minor=row[2],
+                    boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+        need(actual==expected,"STATE backing differs")
+        if held is not None:
+            need(identity(held)==identity(fd) and mount_id(held)==mid,"held STATE substituted")
+        return mid
+    finally:
+        os.close(fd)
+
+
+def verify_runtime(runtime, roots):
+    """Verify complete approved regular-file trees before selected imports.
+
+    Symlinked, writable or nested-mount source views are not accepted.
+    Trusted OS interpreter/stdlib and loader are a separate bootstrap TCB;
+    their exact mapped files must be in the independently approved inventory.
+    """
+    need(type(runtime) is dict and 1<len(runtime)<=8192 and type(roots) is list and roots,
+         "missing runtime inventory")
+    for path, expected in runtime.items():
+        sha(expected)
+        need(file_hash(path,readonly=True)==expected,"runtime bytes differ")
+    observed=set()
+    for root in roots:
+        fd=open_path(root,directory=True)
+        try:
+            mid=mount_id(fd)
+            need(os.fstatvfs(fd).f_flag & os.ST_RDONLY,"runtime root writable")
+            for base,dirs,files in os.walk(root,followlinks=False):
+                for name in dirs+files:
+                    path=str(Path(base)/name)
+                    child=open_path(path,directory=name in dirs)
+                    try:
+                        need(mount_id(child)==mid,"nested runtime mount")
+                    finally:
+                        os.close(child)
+                    if name in files:
+                        observed.add(path)
+        finally:
+            os.close(fd)
+    selected={p for p in runtime if any(Path(p).is_relative_to(r) for r in roots)}
+    need(observed==selected,"runtime inventory not closed")
+
+
+def verify_loaded(runtime):
+    for module in tuple(sys.modules.values()):
+        path=getattr(module,"__file__",None)
+        if path:
+            need(str(Path(path).resolve()) in runtime,"unapproved imported module")
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        row=line.split(maxsplit=5)
+        if len(row)==6 and row[5].startswith("/"):
+            need(row[5] in runtime,"unapproved mapped runtime file")
+
+
+def harden():
+    """Irreversible process protection before key access; fail closed."""
+    libc=ctypes.CDLL(None,use_errno=True)
+    need(libc.prctl(4,0,0,0,0)==0 and libc.prctl(3,0,0,0,0)==0,"dumpable process")
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+    need(libc.prctl(38,1,0,0,0)==0,"cannot set no_new_privs")
+    # Resolve libseccomp from the trusted OS; no external executable.
+    sec=ctypes.CDLL("libseccomp.so.2",use_errno=True)
+    sec.seccomp_init.argtypes=[ctypes.c_uint32]
+    sec.seccomp_init.restype=ctypes.c_void_p
+    sec.seccomp_syscall_resolve_name.argtypes=[ctypes.c_char_p]
+    sec.seccomp_syscall_resolve_name.restype=ctypes.c_int
+    sec.seccomp_rule_add.argtypes=[ctypes.c_void_p,ctypes.c_uint32,ctypes.c_int,ctypes.c_uint]
+    sec.seccomp_load.argtypes=[ctypes.c_void_p]
+    sec.seccomp_release.argtypes=[ctypes.c_void_p]
+    ctx=sec.seccomp_init(0x7fff0000)
+    need(ctx,"cannot initialize syscall filter")
+    try:
+        for name in ("clone","clone3","fork","vfork","execve","execveat","ptrace",
+                     "process_vm_readv","process_vm_writev","mount","umount2","setns","unshare",
+                     "bpf","open_by_handle_at","pidfd_getfd","io_uring_setup"):
+            nr=sec.seccomp_syscall_resolve_name(name.encode())
+            need(nr>=0 and sec.seccomp_rule_add(ctx,0x00050000|errno.EPERM,nr,0)==0,
+                 "cannot install syscall refusal")
+        need(sec.seccomp_load(ctx)==0,"cannot load syscall filter")
+    finally:
+        sec.seccomp_release(ctx)
+
+
+def load_selection():
+    raw=read_file(APPROVAL,private=True)
+    selected=json.loads(raw,object_pairs_hook=unique)
+    approval=read_file(APPROVAL_DIGEST,private=True,limit=65).decode("ascii").strip()
+    sha(approval)
+    need(canonical(selected)==raw and hashlib.sha256(raw).hexdigest()==approval,
+         "independent supervisor selection differs")
+    return selected,approval
+
+
+def recover_selected(selected, approved_sha256):
+    """Internal fixed dispatch; production entry remains disabled.
+
+    The manager/Host owner independently selects this exact process and
+    approval from outside application storage. No caller-supplied callback.
+    """
+    exact(selected,"schema grant runtime_roots unit backing owner_pin state_pin signer_pin public_key policy authority request signed_delivery")
+    need(selected["schema"]==SCHEMA and digest(selected)==approved_sha256,"supervisor selection differs")
+    g=selected["grant"]
+    need(g["process"]["pid"]==os.getpid(),"wrong selected process")
+    need(file_hash(selected["unit"])==g["unit_sha256"],"selected unit differs")
+    need(sys.flags.isolated and sys.dont_write_bytecode and sys.flags.no_site,
+         "trusted bootstrap flags required")
+    verify_runtime(g["runtime"],selected["runtime_roots"])
+    # The approved roots are selected before importing any recovery code.
+    sys.path[:]=selected["runtime_roots"]
+    from zog.host_install import archive_ack_recovery_role as role
+    from zog.host_install import archive_ack_recovery as journal
+    from zog.host_install import archive_provider_receiver as receiver
+    from zog.host_install.archive_state_lock_custody import StateLockCustody
+    from zog.host_identify import archive_credentials as ac
+    from zog.archive_mirror import application_publication_recovery, provider_credentials
+    from zog.host_identify import credential_delivery
+    import archive_provider_signer_journal as signer_module
+    harden()
+    verify_loaded(g["runtime"])
+    # Only DAC_OVERRIDE is required for the app-owned original lock/data;
+    # all other capabilities (including ptrace, SYS_ADMIN) must be absent.
+    need(all(int(v,16)==(2 if k in ("CapEff","CapPrm","CapBnd") else 0)
+             for k,v in g["process"]["capabilities"].items())
+         and set(g["process"]["capabilities"])=={"CapEff","CapPrm","CapBnd","CapAmb","CapInh"},
+         "unexpected selected capabilities")
+    role.verify_role(g,digest(g),initial=True)
+    pub=bytes.fromhex(selected["public_key"])
+    need(len(pub)==32 and hashlib.sha256(pub).hexdigest()==g["public_key_sha256"],"foreign public key")
+    p=selected["state_pin"]; sp=selected["signer_pin"]
+    need(p["state"]==sp["state"] and p["backend"]==sp["backend"],"foreign STATE")
+    def current():
+        actual, approval=load_selection()
+        need(approval==approved_sha256 and actual==selected,"live selection replaced")
+        role.verify_role(g,digest(g))
+        backing(p["state"],selected["backing"])
+    current()
+    auth=dict(selected["authority"])
+    auth["authority_public_key"]=bytes.fromhex(auth["authority_public_key"])
+    auth["now"]=int(time.time())
+    def live(policy,verified,kind):
+        current()
+        observed=ac.verify_provider_authorization(auth["signed_authorization"],
+            auth["authority_public_key"],expected_issuer=auth["expected_issuer"],
+            scope=auth["scope"],now=int(time.time()))
+        need(observed==verified and kind=="installed" and observed["status"]=="approved",
+             "current authority differs")
+    def custody(**fds):
+        current()
+        mid=backing(p["state"],selected["backing"],held=fds["state_fd"])
+        for name in ("directory_fd","lock_fd","key_fd","member_fd"):
+            fd=fds[name]
+            if fd is not None:
+                need(mount_id(fd)==mid,"signer member backing differs")
+    state=StateLockCustody(p,g["state_pin_sha256"],verify_backing=current)
+    owner=receiver.OfflineArchiveReceiver(p["owner"],enabled=True)
+    j=journal.ObservationJournal(owner,selected["owner_pin"],attester_public_key=pub,
+                                  verify_custody=current,verify_live=live,custody=state)
+    signer=signer_module.SignerJournal(sp["directory"],sp,g["signer_pin_sha256"],
+                                       public_key=pub,verify_custody=custody)
+    return role.run_selected(g,digest(g),jnl=j,signer=signer,policy=selected["policy"],
+              authority=auth,request=selected["request"],signed_delivery=selected["signed_delivery"])
+
+
+def main():
+    # No production path until independent manager/runtime/backing and role
+    # isolation integration is accepted. Never print selection or key bytes.
+    if not LIVE_ACTIVATION:
+        raise SystemExit("archive recovery supervisor native activation HOLD")
+    need(len(sys.argv)==1,"arguments forbidden")
+    selected,approval=load_selection()
+    recover_selected(selected,approval)
+
+
+if __name__=="__main__":
+    main()
