@@ -17,6 +17,7 @@ import select
 import socket
 import stat
 import struct
+import subprocess
 import sys
 import time
 from contextlib import contextmanager
@@ -24,6 +25,8 @@ from contextlib import contextmanager
 LIVE_ACTIVATION = False
 APPROVAL = Path("/etc/zog/archive-recovery/selection.json")
 APPROVAL_DIGEST = Path("/etc/zog/archive-recovery/selection.sha256")
+SERVICE = "zog-archive-ack-recovery.service"
+SYSTEMCTL = "/usr/bin/systemctl"
 SCHEMA = "zog-archive-recovery-supervisor-v1"
 
 
@@ -138,11 +141,13 @@ def proc_identity(pid):
     exe = os.readlink(base/"exe")
     fd = os.open(base/"exe", os.O_RDONLY | os.O_CLOEXEC)
     try:
+        before=os.fstat(fd)
         with os.fdopen(os.dup(fd),"rb") as stream:
             exe_sha = hashlib.file_digest(stream,"sha256").hexdigest()
         named = open_path(exe)
         try:
-            need(identity(fd)==identity(named), "process executable replaced")
+            need(fingerprint(before)==fingerprint(os.fstat(fd))==fingerprint(os.fstat(named)),
+                 "process executable replaced")
         finally:
             os.close(named)
     finally:
@@ -291,7 +296,8 @@ def verify_runtime(runtime, roots):
     Trusted OS interpreter/stdlib and loader are a separate bootstrap TCB;
     their exact mapped files must be in the independently approved inventory.
     """
-    need(type(runtime) is dict and 1<len(runtime)<=8192 and type(roots) is list and roots,
+    need(type(runtime) is dict and 1<len(runtime)<=8192 and type(roots) is list and roots
+         and len(set(roots))==len(roots) and all(Path(r).is_absolute() and r!="/" and str(Path(r))==r for r in roots),
          "missing runtime inventory")
     for path, expected in runtime.items():
         sha(expected)
@@ -302,7 +308,8 @@ def verify_runtime(runtime, roots):
         try:
             mid=mount_id(fd)
             _immutable_mount(fd)
-            for base,dirs,files in os.walk(root,followlinks=False):
+            def fail(error):raise error
+            for base,dirs,files in os.walk(root,followlinks=False,onerror=fail):
                 for name in dirs+files:
                     path=str(Path(base)/name)
                     child=open_path(path,directory=name in dirs)
@@ -331,12 +338,16 @@ def verify_loaded(runtime):
             need(row[5] in runtime,"unapproved mapped runtime file")
 
 
-def harden():
-    """Irreversible process protection before key access; fail closed."""
+def protect_memory():
     libc=ctypes.CDLL(None,use_errno=True)
     need(libc.prctl(4,0,0,0,0)==0 and libc.prctl(3,0,0,0,0)==0,"dumpable process")
     resource.setrlimit(resource.RLIMIT_CORE,(0,0))
     need(libc.prctl(38,1,0,0,0)==0,"cannot set no_new_privs")
+
+
+def harden():
+    """Irreversible process protection before key access; fail closed."""
+    protect_memory()
     # Resolve libseccomp from the trusted OS; no external executable.
     sec=ctypes.CDLL("libseccomp.so.2",use_errno=True)
     sec.seccomp_init.argtypes=[ctypes.c_uint32]
@@ -362,6 +373,44 @@ def harden():
         sec.seccomp_release(ctx)
 
 
+MANAGER_KEYS=("Id","MainPID","InvocationID","ControlGroup","FragmentPath",
+              "DropInPaths","ExecStart","User","Group","PrivateMounts",
+              "PrivateNetwork","NoNewPrivileges","CapabilityBoundingSet",
+              "ProtectSystem","ReadWritePaths","LoadState")
+
+
+def verify_manager(unit,process,selected,systemctl_sha256):
+    """Actual manager readback before key access, never a caller-written PID.
+
+    The independently approved grant pins the stable effective unit properties
+    and the dynamic invocation. The trusted supervisor must fence manager
+    reloads and all authority writers until this one operation terminates.
+    """
+    sha(systemctl_sha256)
+    need(file_hash(SYSTEMCTL)==systemctl_sha256,"trusted manager tool differs")
+    result=subprocess.run([SYSTEMCTL,"--no-pager","--all","show",
+            "--property="+",".join(MANAGER_KEYS),SERVICE],
+            check=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            text=True,timeout=10,env={"PATH":"/usr/bin:/bin","LANG":"C"})
+    values={}
+    for line in result.stdout.splitlines():
+        k,sep,v=line.partition("=")
+        need(sep and k not in values,"invalid manager readback")
+        values[k]=v
+    exact(values," ".join(MANAGER_KEYS))
+    need(values==selected and values["Id"]==SERVICE
+         and values["MainPID"]==str(process["pid"])
+         and values["InvocationID"]==process["invocation_id"]
+         and values["ControlGroup"] and ("0::"+values["ControlGroup"]+"\n")==process["cgroup"]
+         and values["FragmentPath"]==unit and values["DropInPaths"]==""
+         and values["User"]==values["Group"]=="root"
+         and values["PrivateMounts"]==values["PrivateNetwork"]==values["NoNewPrivileges"]=="yes"
+         and values["CapabilityBoundingSet"]=="cap_dac_override"
+         and values["ProtectSystem"]=="strict" and values["LoadState"]=="loaded",
+         "effective manager selection differs")
+    return True
+
+
 def load_selection():
     raw=read_file(APPROVAL,private=True)
     selected=json.loads(raw,object_pairs_hook=unique)
@@ -378,8 +427,9 @@ def recover_selected(selected, approved_sha256):
     The manager/Host owner independently selects this exact process and
     approval from outside application storage. No caller-supplied callback.
     """
-    exact(selected,"schema grant runtime_roots unit backing owner_pin state_pin signer_pin public_key policy authority authority_file policy_file request signed_delivery")
+    exact(selected,"schema grant runtime_roots unit manager systemctl_sha256 backing owner_pin state_pin signer_pin public_key policy authority authority_file policy_file request signed_delivery")
     need(selected["schema"]==SCHEMA and digest(selected)==approved_sha256,"supervisor selection differs")
+    protect_memory()
     g=selected["grant"]
     pnow=proc_identity(os.getpid())
     expected=g["process"]
@@ -389,6 +439,7 @@ def recover_selected(selected, approved_sha256):
          and expected["invocation_id"]==os.environ.get("INVOCATION_ID"),
          "wrong selected process")
     need(file_hash(selected["unit"])==g["unit_sha256"],"selected unit differs")
+    verify_manager(selected["unit"],expected,selected["manager"],selected["systemctl_sha256"])
     def authority_files():
         need(read_file(selected["authority_file"],private=True)==canonical(selected["authority"]["signed_authorization"])
              and read_file(selected["policy_file"],private=True)==canonical(selected["policy"]),
@@ -465,6 +516,7 @@ def main():
     if not LIVE_ACTIVATION:
         raise SystemExit("archive recovery supervisor native activation HOLD")
     need(len(sys.argv)==1,"arguments forbidden")
+    protect_memory()
     selected,approval=load_selection()
     recover_selected(selected,approval)
 
