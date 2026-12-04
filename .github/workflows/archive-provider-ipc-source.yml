@@ -82,7 +82,7 @@ jobs:
         run: |
           sudo unshare --mount --propagation private env \
             ZOG_ARCHIVE_SUPERVISOR_MOUNTS=1 "$(command -v python)" -B -m pytest -q \
-            tests/test_archive_recovery_supervisor.py -k 'same_device_state or readonly_runtime or other_root_service'
+            tests/test_archive_recovery_supervisor.py -k 'same_device_state or readonly_runtime or other_root_service or other_role_private_pid'
       - name: No native archive authority
         if: always()
         run: echo 'Source shape only; no root-control listener, native socket, UID/GID, sealed FD transmission, credential movement or production activation.' >> "$GITHUB_STEP_SUMMARY"

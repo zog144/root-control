@@ -57,11 +57,13 @@ SOCK_SEQPACKET inode to kernel SO_PEERCRED and a retained pidfd, actual
 PID/starttime/cgroup/invocation/executable hash and commandline. Bound
 installer original-channel guard runs before/after existing socket checks,
 no reconnect/replay. A connection's SO_PEERCRED does NOT authenticate
-every subsequent message sender if an fd is inherited or passed. Native
-owner must exclude that and independently verify actual app runtime/unit.
-Host-install and archive-mirror must integrate per-message SCM_CREDENTIALS
-(only exact original peer allowed, reject unexpected SCM_RIGHTS) or prove
-socket nontransferability across the complete frame/receipt commit.
+every subsequent message sender if an fd is inherited or passed. The root-control CredentialSocket adapter now enables SO_PASSCRED before
+original dispatch, requires exactly one matching kernel SCM_CREDENTIALS
+on the receipt packet, rejects/truncates unexpected ancillary including
+SCM_RIGHTS and closes received rights, then strips only verified credentials
+for the existing installer no-ancillary frame parser. This does not change
+application payload bytes or authorize redelivery. Native owner must still
+independently verify actual app runtime/unit and fence peer role changes.
 A postpublication peer failure is uncertain, never a retry authority.
 Existing app frame hook remains synthetic until integrated original writer.
 
@@ -75,6 +77,10 @@ other privileged process root aliases. Ordinary root roles must receive a
 masked key directory and no DAC/ptrace/mount bypass, protected private
 PID/proc view excluding trusted Host root aliases, no writable shared
 aliases or inherited descriptors; unrestricted administrator stays in TCB.
+A separate actual private PID/proc + masked mount fixture verifies that an
+ordinary capability-free root role cannot traverse the trusted Host root
+through host PID proc aliases. The per-message test uses a forked sender
+sharing the original socket and an unexpected FD; both must be refused.
 Manager parser test uses simulated readback. No actual selected systemd
 unit launch or full recovery through this supervisor yet. Existing
 installer real signer/app/locks test uses synthetic supervisor facts.

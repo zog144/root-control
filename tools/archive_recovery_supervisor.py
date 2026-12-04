@@ -5,6 +5,7 @@ selection are the TCB. No user-facing RPC, path selection, plugin or signer
 service. The same process invokes the installer role. This is not a proof
 of isolation from unrestricted host root.
 """
+import array
 import ctypes
 import errno
 import hashlib
@@ -205,6 +206,48 @@ class Peer:
         os.close(self.pidfd)
 
 
+class CredentialSocket:
+    """Retain the exact socket; authenticate each original receipt packet.
+
+    The installer deliberately accepts no ancillary payload. Strip only the
+    one verified kernel SCM_CREDENTIALS record; reject and close all rights.
+    No new transport, forwarding, or reconstructed socket.
+    """
+    def __init__(self,sock,process):
+        self._socket=sock
+        self._creds=(process["pid"],process["uid"][1],process["gid"][1])
+        sock.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+
+    def __getattr__(self,name):
+        return getattr(self._socket,name)
+
+    def recvmsg(self,size,ancillary,flags=0):
+        need(self._socket.getsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED)==1,
+             "original packet credentials disabled")
+        data,anc,msgflags,address=self._socket.recvmsg(size,
+            ancillary+socket.CMSG_SPACE(struct.calcsize("3i")),
+            flags|socket.MSG_CMSG_CLOEXEC)
+        credentials=[]
+        rights=[]
+        unexpected=False
+        try:
+            for level,kind,body in anc:
+                if level==socket.SOL_SOCKET and kind==socket.SCM_RIGHTS:
+                    ints=array.array("i")
+                    ints.frombytes(body[:len(body)//ints.itemsize*ints.itemsize])
+                    rights.extend(ints)
+                    unexpected=True
+                elif level==socket.SOL_SOCKET and kind==socket.SCM_CREDENTIALS and len(body)==12:
+                    credentials.append(struct.unpack("3i",body))
+                else:
+                    unexpected=True
+            need(not unexpected and not msgflags&(socket.MSG_TRUNC|socket.MSG_CTRUNC)
+                 and credentials==[self._creds],"original packet sender differs")
+            return data,[],msgflags,address
+        finally:
+            for fd in rights:os.close(fd)
+
+
 class OriginalChannel:
     """Wrap original-time channel only, never create one from recovery."""
     def __init__(self, channel, peer):
@@ -240,14 +283,19 @@ def original_channel(owner, sock, *, peer_selection, peer_sha256,
     boundary, not just a final post-publication assertion.
     """
     from zog.host_install.archive_original_receipt_pin import OriginalPublicationChannel
+    # Authenticate the independently selected connecting peer before
+    # enabling per-packet credentials on that same socket.
     peer=Peer(sock,peer_selection,approved_sha256=peer_sha256)
     try:
+        guarded=CredentialSocket(sock,peer.expected["process"])
+        peer.sock=guarded
+        peer.check()
         class BoundChannel(OriginalPublicationChannel):
             def _verify_socket(self):
                 peer.check()
                 super()._verify_socket()
                 peer.check()
-        channel=BoundChannel(owner,sock,policy=policy,transfer=transfer,
+        channel=BoundChannel(owner,guarded,policy=policy,transfer=transfer,
                               request=request,signed_delivery=signed_delivery)
         return OriginalChannel(channel,peer)
     except BaseException:

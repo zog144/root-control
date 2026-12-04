@@ -267,3 +267,86 @@ def test_effective_manager_selection_refuses_foreign_process_or_writes(monkeypat
 
 def test_no_unknown_companion_source():
     with pytest.raises(s.Hold):s.verify_companions({})
+
+
+def test_original_packet_sender_not_just_connecting_peer(private):
+    server=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+    address=str(private/"packet.sock");server.bind(address);server.listen(1);server.settimeout(5)
+    env=dict(os.environ,INVOCATION_ID=uuid.uuid4().hex)
+    executable=str(Path("/usr/bin/python3").resolve())
+    code="""import os,socket,sys,array
+s=socket.socket(socket.AF_UNIX,socket.SOCK_SEQPACKET)
+s.connect(sys.argv[1])
+s.recv(1)
+s.send(b'original')
+p=os.fork()
+if p==0:
+    s.send(b'substituted')
+    os._exit(0)
+os.waitpid(p,0)
+fd=os.open('/dev/null',os.O_RDONLY)
+s.sendmsg([b'foreign-right'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[fd]))])
+os.close(fd)
+s.recv(1)
+"""
+    child=subprocess.Popen([executable,"-I","-B","-c",code,address],env=env)
+    try:
+        conn,_=server.accept()
+        with conn:
+            conn.settimeout(5)
+            expected=dict(process=s.proc_identity(child.pid),socket_identity=s.identity(conn.fileno()),
+                          app_source_sha256="sha256:"+"a"*64)
+            peer=s.Peer(conn,expected,approved_sha256=s.digest(expected))
+            try:
+                guarded=s.CredentialSocket(conn,expected["process"]);peer.sock=guarded
+                conn.send(b"x")
+                assert guarded.recvmsg(32,80)[0]==b"original"
+                # A forked sender inherits the same socket. SO_PEERCRED and
+                # the pidfd still identify the original connector.
+                assert peer.check()
+                with pytest.raises(s.Hold,match="packet sender"):
+                    guarded.recvmsg(32,80)
+                count=len(os.listdir("/proc/self/fd"))
+                with pytest.raises(s.Hold,match="packet sender"):
+                    guarded.recvmsg(32,80)
+                assert len(os.listdir("/proc/self/fd"))==count
+                assert peer.check()
+                conn.send(b"x")
+                assert child.wait(timeout=5)==0
+            finally:peer.close()
+    finally:
+        server.close()
+        if child.poll() is None:child.kill();child.wait()
+
+
+@mounts
+def test_other_role_private_pid_view_excludes_host_root_aliases(private):
+    keydir=private/"signer";keydir.mkdir(mode=0o700)
+    key=keydir/"signer-key.raw";key.write_bytes(b"x"*32);key.chmod(0o600)
+    masked=private/"masked";masked.mkdir(mode=0o700)
+    host_pid=os.getpid()
+    outer=os.fork()
+    if outer==0:
+        try:
+            libc=ctypes.CDLL(None,use_errno=True)
+            assert libc.unshare(0x00020000|0x20000000)==0
+            subprocess.run(["mount","--make-rprivate","/"],check=True)
+            inner=os.fork()
+            if inner==0:
+                try:
+                    subprocess.run(["mount","-t","proc","proc","/proc"],check=True)
+                    subprocess.run(["mount","--bind",str(masked),str(keydir)],check=True)
+                    drop_role_caps(libc)
+                    assert os.getpid()==1
+                    assert not Path(f"/proc/{host_pid}").exists()
+                    for path in (key,Path("/proc/1/root")/str(key).lstrip("/"),
+                                 Path(f"/proc/{host_pid}/root")/str(key).lstrip("/")):
+                        try:fd=os.open(path,os.O_RDONLY)
+                        except OSError as e:
+                            assert e.errno in (errno.ENOENT,errno.EACCES,errno.EPERM)
+                        else:os.close(fd);os._exit(41)
+                    os._exit(0)
+                except BaseException:os._exit(42)
+            os._exit(os.waitstatus_to_exitcode(os.waitpid(inner,0)[1]))
+        except BaseException:os._exit(43)
+    assert os.waitstatus_to_exitcode(os.waitpid(outer,0)[1])==0
