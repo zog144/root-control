@@ -105,7 +105,7 @@ def fingerprint(st):
             st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def read_file(path, *, limit=16*1024*1024, private=False, readonly=False):
+def read_file(path, *, limit=16*1024*1024, private=False, readonly=False, expected_mount=None):
     fd = open_path(path)
     try:
         before = os.fstat(fd)
@@ -114,6 +114,8 @@ def read_file(path, *, limit=16*1024*1024, private=False, readonly=False):
             need(stat.S_IMODE(before.st_mode) == 0o600, "selection not private")
         if readonly:
             _immutable_mount(fd)
+        if expected_mount is not None:
+            need(mount_id(fd)==expected_mount,"selected file backing differs")
         raw = os.pread(fd, before.st_size+1, 0)
         named = open_path(path)
         try:
@@ -327,7 +329,41 @@ def verify_runtime(runtime, roots):
     need(observed==selected,"runtime inventory not closed")
 
 
-def verify_loaded(runtime):
+# Exact reviewed first-party bytes, in addition to independently approved
+# SHA256 inventory. A change to these companions requires separate review.
+CRITICAL = {
+    "zog/host_install/archive_ack_recovery_role.py":"359d100e3297cddeb610fa4e1bf53da526b4468c",
+    "zog/host_install/archive_ack_recovery.py":"e96f9040690bfb30b1b2f6a813ffee4ec989807f",
+    "zog/host_install/archive_terminal_recovery.py":"29740e050e7d5f042841a03f6296e78733d9ebee",
+    "zog/host_install/archive_state_lock_custody.py":"d92614861178d3d2ea0c2e19ce321e6b0c286af6",
+    "zog/host_install/archive_provider_receiver.py":"926581a17690820e71245fff6a653f60a90dea7f",
+    "zog/host_install/archive_provider_protected_ipc.py":"bea7a473a37d7ada67914e715c00ae3a2225446b",
+    "zog/host_install/archive_original_receipt_pin.py":"c131cc5b771c4adb7b79468facebf66c89af8d07",
+    "zog/archive_mirror/application_publication_recovery.py":"05b4cf28d6f32a6b14d9d063b9461bfa62a2f50b",
+    "zog/archive_mirror/provider_credentials.py":"da0523e390ae381080ee72fac9e2d37362a0e09a",
+    "archive_provider_signer_journal.py":"4fd77bd0acd859e77fc7d94d7ed1fc5d0de75156",
+}
+
+
+def verify_companions(runtime):
+    selected={}
+    for suffix,blob in CRITICAL.items():
+        matches=[p for p in runtime if p.endswith("/"+suffix)]
+        need(len(matches)==1,"missing or ambiguous reviewed companion")
+        path=matches[0]
+        raw=read_file(path,readonly=True)
+        need(hashlib.sha256(raw).hexdigest()==runtime[path]
+             and hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw,
+                              usedforsecurity=False).hexdigest()==blob,
+             "reviewed companion bytes differ")
+        selected[suffix[:-3].replace("/",".")]=path
+    return selected
+
+
+def verify_loaded(runtime,companions=None):
+    for name,path in (companions or {}).items():
+        if name in sys.modules:
+            need(getattr(sys.modules[name],"__file__",None)==path,"foreign companion import")
     for module in tuple(sys.modules.values()):
         path=getattr(module,"__file__",None)
         if path:
@@ -450,6 +486,9 @@ def recover_selected(selected, approved_sha256):
     need(sys.flags.isolated and sys.dont_write_bytecode and sys.flags.no_site,
          "trusted bootstrap flags required")
     verify_runtime(g["runtime"],selected["runtime_roots"])
+    companions=verify_companions(g["runtime"])
+    need(not any(name=="zog" or name.startswith("zog.") or name=="archive_provider_signer_journal" for name in sys.modules),
+         "recovery code imported before admission")
     # The approved roots are selected before importing any recovery code.
     sys.path[:]=selected["runtime_roots"]
     from zog.host_install import archive_ack_recovery_role as role
@@ -461,7 +500,7 @@ def recover_selected(selected, approved_sha256):
     from zog.host_identify import credential_delivery
     import archive_provider_signer_journal as signer_module
     harden()
-    verify_loaded(g["runtime"])
+    verify_loaded(g["runtime"],companions)
     # Only DAC_OVERRIDE is required for the app-owned original lock/data;
     # all other capabilities (including ptrace, SYS_ADMIN) must be absent.
     need(all(int(v,16)==(2 if k in ("CapEff","CapPrm","CapBnd") else 0)
@@ -482,7 +521,7 @@ def recover_selected(selected, approved_sha256):
         role.verify_role(g,digest(g))
         need(file_hash(selected["unit"])==g["unit_sha256"],"selected unit changed")
         authority_files()
-        verify_loaded(g["runtime"])
+        verify_loaded(g["runtime"],companions)
         backing(p["state"],selected["backing"])
     current()
     # Read the existing original envelopes only after role admission. The
@@ -495,12 +534,7 @@ def recover_selected(selected, approved_sha256):
              and not path.is_relative_to(Path(sp["directory"]))
              and not path.is_relative_to(Path(p["app_lock"]).parent),
              "original envelope outside selected protected owner STATE")
-        raw=read_file(path,private=True)
-        fd=open_path(path)
-        try:
-            need(mount_id(fd)==backing(p["state"],selected["backing"]),
-                 "original envelope backing differs")
-        finally:os.close(fd)
+        raw=read_file(path,private=True,expected_mount=backing(p["state"],selected["backing"]))
         value=json.loads(raw,object_pairs_hook=unique)
         need(canonical(value)==raw and digest(value)==expected_digest,
              "original protected envelope differs")

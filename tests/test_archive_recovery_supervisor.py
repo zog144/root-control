@@ -239,3 +239,31 @@ def test_other_root_service_role_cannot_read_key_or_recovery_memory(private):
 def test_production_dispatch_disabled():
     assert s.LIVE_ACTIVATION is False
     with pytest.raises(SystemExit,match="activation HOLD"):s.main()
+
+
+def test_effective_manager_selection_refuses_foreign_process_or_writes(monkeypatch):
+    from types import SimpleNamespace
+    unit="/etc/systemd/system/"+s.SERVICE
+    process=dict(pid=123,invocation_id="a"*32,cgroup="0::/system.slice/"+s.SERVICE+"\n")
+    state="/state/archive"
+    values=dict(Id=s.SERVICE,MainPID="123",InvocationID=process["invocation_id"],
+        ControlGroup="/system.slice/"+s.SERVICE,FragmentPath=unit,DropInPaths="",
+        ExecStart="approved fixture command",User="root",Group="root",PrivateMounts="yes",
+        PrivateNetwork="yes",NoNewPrivileges="yes",CapabilityBoundingSet="cap_dac_override",
+        ProtectSystem="strict",ReadWritePaths=state,LoadState="loaded")
+    monkeypatch.setattr(s,"file_hash",lambda _: "a"*64)
+    current=dict(values)
+    def manager(args,**kwargs):
+        assert args[-1]==s.SERVICE
+        return SimpleNamespace(stdout="\n".join(k+"="+v for k,v in current.items()))
+    monkeypatch.setattr(s.subprocess,"run",manager)
+    assert s.verify_manager(unit,process,values,"a"*64,state)
+    for change in (dict(MainPID="124"),dict(InvocationID="b"*32),
+                   dict(DropInPaths="/foreign.conf"),dict(PrivateNetwork="no"),
+                   dict(ReadWritePaths=state+" /etc"),dict(CapabilityBoundingSet="cap_sys_ptrace")):
+        current.clear();current.update(values,**change)
+        with pytest.raises(s.Hold):s.verify_manager(unit,process,current,"a"*64,state)
+
+
+def test_no_unknown_companion_source():
+    with pytest.raises(s.Hold):s.verify_companions({})
