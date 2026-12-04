@@ -330,10 +330,12 @@ def test_other_role_private_pid_view_excludes_host_root_aliases(private):
         try:
             libc=ctypes.CDLL(None,use_errno=True)
             assert libc.unshare(0x00020000|0x20000000)==0
-            subprocess.run(["mount","--make-rprivate","/"],check=True)
+            # The first child MUST remain PID 1 for the lifetime of this
+            # namespace; running mount as the first child would destroy it.
             inner=os.fork()
             if inner==0:
                 try:
+                    subprocess.run(["mount","--make-rprivate","/"],check=True)
                     subprocess.run(["mount","-t","proc","proc","/proc"],check=True)
                     subprocess.run(["mount","--bind",str(masked),str(keydir)],check=True)
                     drop_role_caps(libc)
