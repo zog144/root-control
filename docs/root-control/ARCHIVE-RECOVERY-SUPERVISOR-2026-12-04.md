@@ -221,3 +221,36 @@ The supervisor now selects role Git blob
 The other ten critical companion blobs are unchanged. The exact-companion
 fixture also rejects altered role bytes with an independently recomputed
 runtime inventory, in addition to its publisher and adapter substitutions.
+
+## Selected Django application initialization
+
+The archive provider imports its existing Django models through `store.py`.
+Configuring settings alone does not initialize the application registry, while
+calling `django.setup()` before `recover_selected()` imports Zog before runtime
+admission and is refused. The supervisor therefore initializes Django after
+checking the runtime and exact companions and selecting the approved import
+roots, immediately before importing the recovery/application modules.
+
+The trusted bootstrap selects a fixed `DJANGO_SETTINGS_MODULE` whose source and
+dependencies are part of the immutable approved runtime. It must not initialize
+the archive application before admission. The disposable integration settings
+register the archive application without opening a database or running migrations.
+This uses the application's existing Django dependency; it adds no service,
+account, capability or storage requirement. The complete loaded module and
+mapping checks still run after imports and at the existing recovery boundaries.
+
+For the hosted fixture, the copied interpreter and ELF loader are selected from
+the runner's existing OS runtime, with their standard library, selected source,
+installed dependencies and shared-library closure in the existing readonly
+runtime mount. The copied loader is the actual `/proc/self/exe`; the interpreter
+binary is also included in the runtime inventory. Explicit loader search paths
+and `LC_ALL=C`, `LANG=C` keep runtime mappings in that selected tree. This is
+disposable integration evidence, not persistent-volume or production activation
+acceptance. Source trees used for development remain writable.
+
+The selected authority public key remains a hex string in the canonical JSON
+selection. After admission, the supervisor converts its decoded bytes into the
+existing `Ed25519PublicKey` type required by host-identify's signed authorization
+verifier. Passing bare bytes would fail at public-key fingerprint verification.
+This conversion retains the selected key and existing signature checks; it
+changes no grant, envelope, receipt or wire schema and creates no key material.
