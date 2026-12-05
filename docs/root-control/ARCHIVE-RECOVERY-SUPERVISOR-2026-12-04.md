@@ -247,3 +247,10 @@ binary is also included in the runtime inventory. Explicit loader search paths
 and `LC_ALL=C`, `LANG=C` keep runtime mappings in that selected tree. This is
 disposable integration evidence, not persistent-volume or production activation
 acceptance. Source trees used for development remain writable.
+
+The selected authority public key remains a hex string in the canonical JSON
+selection. After admission, the supervisor converts its decoded bytes into the
+existing `Ed25519PublicKey` type required by host-identify's signed authorization
+verifier. Passing bare bytes would fail at public-key fingerprint verification.
+This conversion retains the selected key and existing signature checks; it
+changes no grant, envelope, receipt or wire schema and creates no key material.

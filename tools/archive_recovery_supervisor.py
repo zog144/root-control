@@ -551,6 +551,7 @@ def recover_selected(selected, approved_sha256):
     from zog.host_identify import archive_credentials as ac
     from zog.archive_mirror import application_publication_recovery, provider_credentials
     from zog.host_identify import credential_delivery
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     import archive_provider_signer_journal as signer_module
     harden()
     verify_loaded(g["runtime"],companions)
@@ -595,7 +596,8 @@ def recover_selected(selected, approved_sha256):
     request=original_envelope("request_file",g["original_request_sha256"])
     signed_delivery=original_envelope("delivery_file",g["original_delivery_sha256"])
     auth=dict(selected["authority"])
-    auth["authority_public_key"]=bytes.fromhex(auth["authority_public_key"])
+    auth["authority_public_key"]=Ed25519PublicKey.from_public_bytes(
+        bytes.fromhex(auth["authority_public_key"]))
     auth["now"]=int(time.time())
     def live(policy,verified,kind):
         current()
