@@ -175,3 +175,49 @@ pending inode/bytes and owner observation journal, zero new observations
 and no FD. Repeat substituted source with recalculated inventory, wrong
 process/backing and app/sender key access refusals. No real credentials
 or production activation, no historical pin migration.
+
+## 2026-12-05 — owner-observed namespace binding for the recovery role
+
+The restricted process cannot rely on reading `/proc/1/ns/mnt` or
+`/proc/1/ns/net`: the existing capability set can correctly deny those reads.
+The selected host-install role now requires
+`zog-archive-ack-recovery-role-v2`. Its existing independently approved grant
+must include a `namespaces` object with exactly `host_mnt`, `host_net`,
+`selected_mnt` and `selected_net`. These are canonical kernel namespace
+identifiers (`mnt:[123]` or `net:[456]`, with positive decimal identifiers),
+measured by the trusted launching owner for PID 1 and the selected process
+during the existing per-invocation rendezvous, bound to the same boot, PID,
+start time and systemd InvocationID. The whole grant digest covers
+these observations together with the exact process identity, expiry, runtime
+and original owner/state/signer/receipt selections.
+
+The child reads only its own mount and network namespace identifiers. The
+role requires these to equal the selected identifiers and to differ from
+the corresponding owner-observed host identifiers. Its full current process
+readback must still equal `grant.process`; that process record retains
+`mount_ns` and `network_ns`, and no longer includes the child-derived
+`private_mount` and `private_network` booleans. This comparison is repeated
+at the existing role checks. It neither accepts caller-selected namespace
+facts nor obtains additional capabilities to inspect PID 1.
+
+The supervisor outer selection remains `zog-archive-recovery-supervisor-v1`;
+it passes the nested role grant unchanged to the exact selected role.
+Old v1 role grants and missing, malformed or mismatched namespace observations
+are refused. Prepare a fresh v2 grant for a fresh selected invocation through
+the existing trusted owner; preserve the original delivery, receipt, journals,
+keys and custody pins. Historical records are not rewritten or automatically
+upgraded. The manager admission-only fixture's separate grant format is not
+a substitute for this complete recovery-role grant.
+
+This is source compatibility work for the observed PID 1 permission failure.
+The existing account, capability, systemd, runtime and storage requirements
+remain in force. Production dispatch remains disabled; complete two-process
+recovery through the restricted supervisor and the outstanding native checks
+above still require their own evidence.
+
+The supervisor now selects role Git blob
+`e98e7c3e61590b2b2e0023e219e2b9a0f6641908` (SHA256
+`db5de6f9083bcc2841511b609d877718e8a168c9eb803d0d8dc34311fac76789`).
+The other ten critical companion blobs are unchanged. The exact-companion
+fixture also rejects altered role bytes with an independently recomputed
+runtime inventory, in addition to its publisher and adapter substitutions.
