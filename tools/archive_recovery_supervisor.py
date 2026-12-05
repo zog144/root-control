@@ -380,7 +380,7 @@ def verify_runtime(runtime, roots):
 # Exact reviewed first-party bytes, in addition to independently approved
 # SHA256 inventory. A change to these companions requires separate review.
 CRITICAL = {
-    "zog/host_install/archive_ack_recovery_role.py":"359d100e3297cddeb610fa4e1bf53da526b4468c",
+    "zog/host_install/archive_ack_recovery_role.py":"e98e7c3e61590b2b2e0023e219e2b9a0f6641908",
     "zog/host_install/archive_ack_recovery.py":"e96f9040690bfb30b1b2f6a813ffee4ec989807f",
     "zog/host_install/archive_terminal_recovery.py":"29740e050e7d5f042841a03f6296e78733d9ebee",
     "zog/host_install/archive_state_lock_custody.py":"d92614861178d3d2ea0c2e19ce321e6b0c286af6",

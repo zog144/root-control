@@ -373,6 +373,7 @@ def test_exact_real_publisher_companions_and_substitution(private):
             shutil.copyfile(source,target)
         publisher=runtime/"zog/archive_mirror/provider_credentials.py"
         adapter=runtime/"zog/archive_mirror/provider_fd_adapter.py"
+        role=runtime/"zog/host_install/archive_ack_recovery_role.py"
         prior=ROOT/"companions/archive-mirror-prior-publisher/src/zog/archive_mirror/provider_credentials.py"
         assert s.CRITICAL["zog/archive_mirror/provider_credentials.py"]=="3b8bedf844288ed6eca006b52b3f6ea3e14cc7b8"
         assert s.CRITICAL["zog/archive_mirror/provider_fd_adapter.py"]=="74c67cdd8059d1f4d7d13319585596fe626bcddf"
@@ -387,8 +388,10 @@ def test_exact_real_publisher_companions_and_substitution(private):
         selected=s.verify_companions(approved)
         assert selected["zog.archive_mirror.provider_credentials"]==str(publisher)
         assert selected["zog.archive_mirror.provider_fd_adapter"]==str(adapter)
+        assert selected["zog.host_install.archive_ack_recovery_role"]==str(role)
         for target,foreign in ((publisher,prior.read_bytes()),
-                               (adapter,adapter.read_bytes()+b"\n# foreign adapter\n")):
+                               (adapter,adapter.read_bytes()+b"\n# foreign adapter\n"),
+                               (role,role.read_bytes()+b"\n# foreign recovery role\n")):
             original=target.read_bytes()
             remount("rw");target.write_bytes(foreign);remount("ro")
             rehashed=inventory()
