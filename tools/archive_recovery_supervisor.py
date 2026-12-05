@@ -540,6 +540,10 @@ def recover_selected(selected, approved_sha256):
          "recovery code imported before admission")
     # The approved roots are selected before importing any recovery code.
     sys.path[:]=selected["runtime_roots"]
+    # The trusted bootstrap selects the settings module; initialize its archive
+    # application only after runtime admission, before provider model imports.
+    import django
+    django.setup()
     from zog.host_install import archive_ack_recovery_role as role
     from zog.host_install import archive_ack_recovery as journal
     from zog.host_install import archive_provider_receiver as receiver
