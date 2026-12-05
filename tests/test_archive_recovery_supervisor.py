@@ -352,3 +352,58 @@ def test_other_role_private_pid_view_excludes_host_root_aliases(private):
             os._exit(os.waitstatus_to_exitcode(os.waitpid(inner,0)[1]))
         except BaseException:os._exit(43)
     assert os.waitstatus_to_exitcode(os.waitpid(outer,0)[1])==0
+
+
+@mounts
+def test_exact_real_publisher_companions_and_substitution(private):
+    """Actual readonly backing, exact successor plus independently rehashed negatives."""
+    import shutil
+    runtime=private/"runtime";runtime.mkdir()
+    subprocess.run(["mount","-t","tmpfs","-o","mode=0755","tmpfs",str(runtime)],check=True)
+    try:
+        for suffix in s.CRITICAL:
+            if suffix.startswith("zog/host_install/"):
+                source=ROOT/"companions/host-install-supervisor/src"/suffix
+            elif suffix.startswith("zog/archive_mirror/"):
+                source=ROOT/"companions/archive-mirror-supervisor/src"/suffix
+            else:
+                source=ROOT/"tools"/suffix
+            target=runtime/suffix
+            target.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(source,target)
+        publisher=runtime/"zog/archive_mirror/provider_credentials.py"
+        adapter=runtime/"zog/archive_mirror/provider_fd_adapter.py"
+        prior=ROOT/"companions/archive-mirror-prior-publisher/src/zog/archive_mirror/provider_credentials.py"
+        assert s.CRITICAL["zog/archive_mirror/provider_credentials.py"]=="3b8bedf844288ed6eca006b52b3f6ea3e14cc7b8"
+        assert s.CRITICAL["zog/archive_mirror/provider_fd_adapter.py"]=="74c67cdd8059d1f4d7d13319585596fe626bcddf"
+        def inventory():
+            return {str(p):hashlib.sha256(p.read_bytes()).hexdigest()
+                    for p in runtime.rglob("*") if p.is_file()}
+        def remount(mode):
+            subprocess.run(["mount","-o","remount,"+mode,str(runtime)],check=True)
+        approved=inventory()
+        remount("ro")
+        s.verify_runtime(approved,[str(runtime)])
+        selected=s.verify_companions(approved)
+        assert selected["zog.archive_mirror.provider_credentials"]==str(publisher)
+        assert selected["zog.archive_mirror.provider_fd_adapter"]==str(adapter)
+        for target,foreign in ((publisher,prior.read_bytes()),
+                               (adapter,adapter.read_bytes()+b"\n# foreign adapter\n")):
+            original=target.read_bytes()
+            remount("rw");target.write_bytes(foreign);remount("ro")
+            rehashed=inventory()
+            assert rehashed[str(target)]!=approved[str(target)]
+            s.verify_runtime(rehashed,[str(runtime)])
+            with pytest.raises(s.Hold,match="reviewed companion bytes differ"):
+                s.verify_companions(rehashed)
+            with pytest.raises(s.Hold,match="runtime bytes differ"):
+                s.verify_runtime(approved,[str(runtime)])
+            remount("rw");target.write_bytes(original);remount("ro")
+            assert s.verify_companions(approved)==selected
+        wrong=dict(approved);wrong[str(publisher)]="0"*64
+        with pytest.raises(s.Hold,match="reviewed companion bytes differ"):
+            s.verify_companions(wrong)
+        duplicate=dict(approved);duplicate[str(private/"duplicate"/"zog/archive_mirror/provider_credentials.py")]=approved[str(publisher)]
+        with pytest.raises(s.Hold,match="missing or ambiguous reviewed companion"):
+            s.verify_companions(duplicate)
+    finally:subprocess.run(["umount",str(runtime)],check=True)

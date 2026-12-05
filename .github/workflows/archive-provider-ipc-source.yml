@@ -53,6 +53,24 @@ jobs:
           ref: 59dbc181f54c6ac29ee5eb1f83b6f322fb73c037
           path: companions/host-identify
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/host-install
+          ref: bc3c60b4c028ff6daa4022d1b9090eb8957bc86a
+          path: companions/host-install-supervisor
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/archive-mirror
+          ref: cec6d6de76f9f3256941db373cfe63e8daea4704
+          path: companions/archive-mirror-supervisor
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/archive-mirror
+          ref: be7581dc767377117e442289b1e6b097bd2f41de
+          path: companions/archive-mirror-prior-publisher
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -83,6 +101,14 @@ jobs:
           sudo unshare --mount --propagation private env \
             ZOG_ARCHIVE_SUPERVISOR_MOUNTS=1 "$(command -v python)" -B -m pytest -q \
             tests/test_archive_recovery_supervisor.py -k 'same_device_state or readonly_runtime or other_root_service or other_role_private_pid'
+      - name: Exact successor publisher and independently rehashed substitution refusal
+        run: |
+          test "$(git -C companions/host-install-supervisor rev-parse HEAD)" = bc3c60b4c028ff6daa4022d1b9090eb8957bc86a
+          test "$(git -C companions/archive-mirror-supervisor rev-parse HEAD)" = cec6d6de76f9f3256941db373cfe63e8daea4704
+          test "$(git -C companions/archive-mirror-prior-publisher rev-parse HEAD)" = be7581dc767377117e442289b1e6b097bd2f41de
+          sudo unshare --mount --propagation private env \
+            ZOG_ARCHIVE_SUPERVISOR_MOUNTS=1 "$(command -v python)" -B -m pytest -q \
+            tests/test_archive_recovery_supervisor.py -k exact_real_publisher_companions
       - name: No native archive authority
         if: always()
         run: echo 'Source shape only; no root-control listener, native socket, UID/GID, sealed FD transmission, credential movement or production activation.' >> "$GITHUB_STEP_SUMMARY"

@@ -388,7 +388,8 @@ CRITICAL = {
     "zog/host_install/archive_provider_protected_ipc.py":"bea7a473a37d7ada67914e715c00ae3a2225446b",
     "zog/host_install/archive_original_receipt_pin.py":"c131cc5b771c4adb7b79468facebf66c89af8d07",
     "zog/archive_mirror/application_publication_recovery.py":"05b4cf28d6f32a6b14d9d063b9461bfa62a2f50b",
-    "zog/archive_mirror/provider_credentials.py":"da0523e390ae381080ee72fac9e2d37362a0e09a",
+    "zog/archive_mirror/provider_credentials.py":"3b8bedf844288ed6eca006b52b3f6ea3e14cc7b8",
+    "zog/archive_mirror/provider_fd_adapter.py":"74c67cdd8059d1f4d7d13319585596fe626bcddf",
     "archive_provider_signer_journal.py":"4fd77bd0acd859e77fc7d94d7ed1fc5d0de75156",
 }
 

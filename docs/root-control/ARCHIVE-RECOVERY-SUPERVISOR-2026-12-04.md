@@ -90,3 +90,88 @@ handshake, configure other role masks, integrate actual app receipt frame,
 rerun full recovery through this supervisor, and test all alternative
 root/proc alias and writer paths on a disposable Host. Work may prepare
 offline interruption fixtures; native activation remains disabled.
+
+
+## 2026-12-05 — real publisher pin alignment and two-process handoff
+
+Successor selection for this supervisor ONLY: host-install
+bc3c60b4c028ff6daa4022d1b9090eb8957bc86a (production source unchanged from 31f06390),
+archive-mirror cec6d6de76f9f3256941db373cfe63e8daea4704, root-control
+signer journal blob 4fd77bd0acd859e77fc7d94d7ed1fc5d0de75156. Keep earlier
+historical source tests pinned separately. Replace provider_credentials
+da0523e390ae381080ee72fac9e2d37362a0e09a with
+3b8bedf844288ed6eca006b52b3f6ea3e14cc7b8 and add the real socket adapter
+74c67cdd8059d1f4d7d13319585596fe626bcddf. The other nine critical blobs
+match the selected sources. No fallback to old bytes, no digest-only
+reapproval of a substituted publisher. New readonly tmpfs fixture stages
+all eleven exact critical files, accepts exact SHA256 + Git blobs,
+refuses rehashed prior publisher and altered adapter, incorrect SHA256,
+and duplicate suffix. It does not attest a native immutable runtime.
+
+Reviewed cec6d6de production changes from be7581dc: FD-only optional
+callback threaded to _install_from_source; actual receive_verified_fd
+constructs fixed callback, checks original receipt name/request/delivery/
+revision/outcome and validate_receipt, socket dev/ino and SO_PEERCRED,
+one bounded canonical send, no new FD. Called after receipt fsync/readback
+and before pending retirement while original app lock held. Errors preserve
+pending; no redelivery. The callback is internal trusted code, not a
+caller-selected native plugin. Publication is not proof of accepted owner
+receipt or signed acknowledgment. Review source/fixture scope only:
+archive-mirror CI 47407182032 (code 0c13b52d, docs-only successor cec6d6de)
+4 cases per version; host-install PR CI 47408709082 88 recovery + 8 separate
+supervisor tests per successor job. Neither runs complete restricted
+supervisor. Keep owner/app roles fenced: sender SO_PEERCRED alone does
+not authenticate each inbound delivery packet on a transferred socket.
+Use a dedicated original connection without descriptor inheritance/
+transfer or alternate writers; the supervisor authenticates receipt
+SCM_CREDENTIALS. Keep real app PID live until retain finishes (bounded
+test rendezvous outside actual callback and after original app lock exit);
+if peer exits or fails after publication, HOLD, no replay. A receipt
+send return is not a durable owner acknowledgment.
+
+Host-install two distinct recovery processes (disposable synthetic
+credential only): first establish exactly one original delivery using
+actual receive_verified_fd + root-control original_channel wrapper and
+independent original peer selection, retain original pin outside app.
+No synthetic frame callback or retrospective pin. Preserve existing
+original signed envelopes, receipt, lock identities, public key and
+journal and approved STATE backing. For each recovery, trusted manager
+starts a fresh bounded process, pauses before reading selection at
+reviewed bootstrap rendezvous, independently measures actual PID/start/
+boot, cgroup, InvocationID, effective unit and actual namespace mount
+identity, then atomically publishes protected selection/grant and its
+digest outside app-controlled storage under exclusive writer fence.
+The child must not mint its own approval. Grant expires within 900s,
+binds actual process (including all capability fields, executable/
+cmdline digests, namespace IDs, interfaces, NNP, seccomp/core, flags),
+runtime SHA256 and unit SHA256, owner/state/signer pins, public key,
+original request/delivery/policy/authority/receipt-pin/receipt hashes.
+Use fixed systemd252 service, no drop-ins, exact ExecStart -I -S -B,
+root:root only DAC_OVERRIDE, private mnt/net, loopback only, NNP, strict
+ProtectSystem, only dedicated STATE writable, actual manager readback
+before hardening. No unrelated fd >2. Ensure the independent grant
+predicts/observes final post-hardening process facts; do not monkeypatch
+_process or verify_manager and claim native proof. Resolve bootstrap
+rendezvous and installed dependency loading before full run, including
+Django configuration if needed by imports, actual OS stdlib/ELF loader/
+libseccomp/extension paths and closed readonly import roots with no
+pyc/pth/hooks, all loaded mappings in inventory. No writable aliases,
+no bypass for root-directory STATE mount mismatch. Original request
+and signed delivery remain 0600 owner-custodied files on approved STATE,
+not duplicated in selection; exact authority and policy protected files.
+Keep all writer fences across both runs; new grant per process, same
+original pins, no resetting journal/high-water or extending old authority.
+Use internal recover_selected only from reviewed disposable bootstrap;
+LIVE_ACTIVATION remains false. Actual manager/role integration and
+independently authenticated volume continuity still require review.
+
+Return sanitized readback of distinct PID/starttime/invocation, exact
+source/runtime digests, manager properties, held STATE and lock identities,
+signer/owner high-water and accepted_count 0->1->2, signed seq [1,2],
+distinct nonces, same receipt/delivery/request, one original writer/send,
+unchanged installed ledger after retry, no pending or retired events.
+Missing original receipt/pin HOLD before signer reserve, preserve exact
+pending inode/bytes and owner observation journal, zero new observations
+and no FD. Repeat substituted source with recalculated inventory, wrong
+process/backing and app/sender key access refusals. No real credentials
+or production activation, no historical pin migration.
