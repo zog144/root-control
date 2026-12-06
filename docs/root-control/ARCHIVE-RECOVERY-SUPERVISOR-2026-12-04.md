@@ -215,12 +215,25 @@ remain in force. Production dispatch remains disabled; complete two-process
 recovery through the restricted supervisor and the outstanding native checks
 above still require their own evidence.
 
-The supervisor now selects role Git blob
+The namespace-only supervisor selection used role Git blob
 `e98e7c3e61590b2b2e0023e219e2b9a0f6641908` (SHA256
 `db5de6f9083bcc2841511b609d877718e8a168c9eb803d0d8dc34311fac76789`).
 The other ten critical companion blobs are unchanged. The exact-companion
 fixture also rejects altered role bytes with an independently recomputed
 runtime inventory, in addition to its publisher and adapter substitutions.
+
+## Runtime verification with shared directory traversal
+
+The selected role now traverses shared runtime directories once per complete
+verification, holding and revalidating a bounded ancestor-descriptor chain.
+It still reads and hashes every selected file at every existing guard; no hash
+or successful verification survives a sweep. Deep paths and descriptor pressure
+fall back to the original per-file verifier. Root-control selects role Git blob
+`70df72353edf195d326ae381bceeef5bf1a8d0b6` (SHA256
+`aaf0b5bebf5adbc53a577f121d9fdbde56703593c997fcd0b5473c09c78d1bc9`).
+The other ten companion selections and all supervisor callbacks are unchanged.
+See the host-install maintained `docs/archive-recovery-runtime-verification.md`
+contract for traversal and tests.
 
 ## Selected Django application initialization
 

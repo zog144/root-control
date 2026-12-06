@@ -56,7 +56,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zog144/host-install
-          ref: 5a00034b965ea592da0c0ea97a26280347cfd508
+          ref: 032978eec9f3b90bbd6f26b83bb959bbe08a4cf1
           path: companions/host-install-supervisor
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -103,7 +103,7 @@ jobs:
             tests/test_archive_recovery_supervisor.py -k 'same_device_state or readonly_runtime or other_root_service or other_role_private_pid'
       - name: Exact successor publisher and independently rehashed substitution refusal
         run: |
-          test "$(git -C companions/host-install-supervisor rev-parse HEAD)" = 5a00034b965ea592da0c0ea97a26280347cfd508
+          test "$(git -C companions/host-install-supervisor rev-parse HEAD)" = 032978eec9f3b90bbd6f26b83bb959bbe08a4cf1
           test "$(git -C companions/archive-mirror-supervisor rev-parse HEAD)" = cec6d6de76f9f3256941db373cfe63e8daea4704
           test "$(git -C companions/archive-mirror-prior-publisher rev-parse HEAD)" = be7581dc767377117e442289b1e6b097bd2f41de
           sudo unshare --mount --propagation private env \
