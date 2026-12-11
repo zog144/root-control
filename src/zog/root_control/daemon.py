@@ -43,6 +43,12 @@ class RootControlDaemon:
         self.build = BuildBackend(self.systemd, journal_barrier=journal_barrier)
         # Internal disposable injection only. No default native enablement.
         self.shared = shared_execution
+        if self.shared is not None:
+            if (self.shared.systemd is not self.systemd or self.shared.ordinary.systemd is not self.systemd
+                    or self.shared.journal_barrier is not journal_barrier
+                    or self.shared.ordinary.journal_barrier is not journal_barrier):
+                raise ValueError("shared and ordinary daemon backends must share manager and barrier")
+            self.build = self.shared.ordinary
 
     def _protect_socket(self):
         # Socket administration is privileged: group grants full controller

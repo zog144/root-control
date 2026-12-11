@@ -405,25 +405,36 @@ class SharedExecution:
                  "successful terminal job evidence absent")
         return True
 
-    def resolve_payload(self,project,request,peer):
-        """Bounded metadata-only large-request transport. No arbitrary paths."""
-        ref=request["request_ref"]
-        fields(ref,"root_id bytes sha256")
-        hex_id(ref["root_id"],32);hex_id(ref["sha256"]);hex_id(request["request_id"])
-        need(ref["sha256"]==request["request_id"] and type(ref["bytes"]) is int
-             and 0<ref["bytes"]<=128*1024*1024,"invalid shared request reference")
-        grant=self.grant(project,peer,ref["root_id"])
+    def resolve_payload(self,project,compact,key,peer):
+        """Exact Box-control package-result-v1 metadata reference."""
+        fields(compact,"operation root_id package index prefix output result_identity replacement workspace_release inventory_ref")
+        need(compact["operation"]=="integrate","reference requires integration")
+        rid=compact["root_id"];hex_id(rid,32);hex_id(key)
+        ref=compact["inventory_ref"]
+        fields(ref,"kind rows_sha256 rows_count rows_bytes")
+        hex_id(ref["rows_sha256"])
+        need(ref["kind"]=="package-result-v1" and type(ref["rows_bytes"]) is int
+             and 0<ref["rows_bytes"]<=64*1024*1024 and type(ref["rows_count"]) is int
+             and ref["rows_count"]>=0,"invalid inventory reference bounds")
+        grant=self.grant(project,peer,rid)
         binding=grant["selection"]
-        need(binding["root_id"]==ref["root_id"],"foreign referenced root")
-        attempt=binding["attempt_id"]
-        # The selection binds the attempt. Do not accept a reference path.
-        import re
-        need(re.fullmatch(r"image-[0-9a-f]{32}",attempt),"foreign referenced attempt")
-        path=project/"state/image-build/attempts"/attempt/"shared-compilation/requests"/(ref["sha256"]+".json")
-        payload=read_json(path,peer,grant["state_backing"]["mount_id"],canonical_length=ref["bytes"])
-        need(type(payload) is dict and payload.get("operation")=="integrate"
-             and payload.get("root_id")==ref["root_id"] and digest(payload)==ref["sha256"],
-             "referenced shared request differs")
+        attempt=binding["attempt_id"];package=compact["package"]
+        need(type(attempt) is str and re.fullmatch(r"image-[0-9a-f]{32}",attempt)
+             and type(package) is str and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+_.-]*",package),
+             "foreign inventory reference path")
+        parent=project/"state/image-build/attempts"/attempt/"packages"/package
+        need(compact["output"]==str(parent/"output"),"foreign inventory output")
+        result=read_json(parent/"result.json",peer,grant["state_backing"]["mount_id"])
+        rows=result["outputs"]
+        need(type(rows) is list and len(rows)==ref["rows_count"],"inventory row count differs")
+        raw=json.dumps(rows,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+        need(len(raw)==ref["rows_bytes"] and hashlib.sha256(raw).hexdigest()==ref["rows_sha256"],
+             "inventory bytes differ")
+        need(result["identity"]==compact["result_identity"]==
+             digest(dict(inputs=result["inputs"],outputs=rows)),"referenced result identity differs")
+        payload={k:v for k,v in compact.items() if k!="inventory_ref"}
+        payload["output_inventory"]=rows
+        need(digest(payload)==key,"referenced request identity differs")
         return payload
 
     def dispatch(self,request,*,peer):
@@ -436,15 +447,13 @@ class SharedExecution:
         if op=="shared_compilation_capabilities":
             fields(request,common)
             need(CAPABILITY_COMPLETE,"shared capability not yet accepted")
-            return dict(contract=CONTRACT,features=["lifecycle","finite-jobs","authoritative-status"])
+            return dict(contract=CONTRACT,features=["lifecycle","finite-jobs","authoritative-status",
+                                                    "inventory-reference-v1","root-cleanup-proof-v1"])
         if op in ("shared_compilation_call","shared_compilation_status"):
-            if "request_ref" in request:
-                fields(request,common+" request_ref request_id")
-                req=self.resolve_payload(project,request,peer)
-            else:
-                fields(request,common+" request request_id")
-                req=request["request"]
-            key=request["request_id"]
+            fields(request,common+" request request_id")
+            req=request["request"];key=request["request_id"]
+            need(type(req) is dict,"invalid shared request")
+            if "inventory_ref" in req:req=self.resolve_payload(project,req,key,peer)
             if op.endswith("_status"):
                 self.grant(project,peer,req["root_id"])
                 return self.store.status(project,req,key,_peer=peer)
@@ -462,16 +471,54 @@ class SharedExecution:
             return self.store.call(project,req,key,_peer=peer)
         if op=="shared_compilation_root_status":
             fields(request,common+" root_id")
-            g=self.grant(project,peer,request["root_id"])
-            out=self.store.root_status(project,request["root_id"],_peer=peer)
-            # Absent root without a retained tombstone is not prune authority.
-            return out
+            return self.root_status(project,request["root_id"],peer)
         need(op in JOBS,"unsupported shared finite operation")
         action=op.removeprefix("shared_build_")
-        fields(request,common+" root_id workspace_id workspace_request job_id"+
+        fields(request,common+" root_id workspace_id workspace_request job_id request_id"+
                (" request" if action in ("prepare","start") else
                 " expected_invocation_id" if action=="cancel" else ""))
         return self.job(project,request,action,peer)
+
+    def root_status(self,project,rid,peer):
+        grant=self.grant(project,peer,rid)
+        result=self.store.root_status(project,rid,_peer=peer)
+        out=dict(root_id=rid,state=result["state"],
+            binding=dict(project_root=str(project),uid=peer[0],gid=peer[1]),
+            pending=result.get("pending"),prefix=result.get("prefix",[]),
+            import_io=result.get("import_io"),integrations=result.get("integrations",[]),
+            footprint_absent=False,jobs=[],cleanup_verified=False)
+        path=self._area(project)/rid
+        if path.exists():
+            for p in sorted((path/"shared-jobs").glob("*.json")):
+                side=json.loads(p.read_text())
+                info_path=path/"jobs"/p.name
+                info=json.loads(info_path.read_text()) if info_path.exists() else {}
+                cleaned=side.get("cleaned") is True and info.get("process_cleanup_complete") is True
+                out["jobs"].append(dict(job_id=side["job_id"],request_id=side["request_id"],
+                    workspace_request=side["workspace_request"],invocation_id=side.get("invocation_id"),
+                    process_cleanup_complete=cleaned,resources_released=cleaned,
+                    terminal=side.get("terminal"),final_slice_io=side.get("final_slice_io")))
+        if out["state"] in ("released","absent") and out["pending"] is None:
+            try:
+                self._ordinary_quiet(project)
+                self._anchors_absent(path)
+                no_mounts(path)
+                # Whole Project PID1/cgroup inventory and original protected
+                # store must agree. Missing manifest alone is not absence.
+                for current,dirs,_files in os.walk("/sys/fs/cgroup",followlinks=False):
+                    need(not any(n.startswith("zog-"+project.name+"-") and
+                         n.endswith((".service",".slice")) for n in dirs),"Project cgroup retained")
+                if out["state"]=="released":
+                    need(result["footprint_absent"] is True and all(
+                         j["process_cleanup_complete"] for j in out["jobs"]),"released cleanup differs")
+                else:need(not path.exists() and not path.is_symlink(),"absent root footprint retained")
+                out["footprint_absent"]=out["cleanup_verified"]=True
+            except (OSError,SystemdBackendError,ValueError,KeyError):
+                pass
+        from .protocol import MAX_MESSAGE
+        need(len(json.dumps(dict(ok=True,result=out),separators=(",",":")).encode())<=MAX_MESSAGE,
+             "shared root status exceeds bounded frame")
+        return out
 
     def _workspace_guard(self,project,record,w,peer):
         self.authorize(project,record["binding"],peer)
@@ -487,6 +534,10 @@ class SharedExecution:
     def job(self,project,req,action,peer):
         rid,job,wid,wkey=(req[k] for k in ("root_id","job_id","workspace_id","workspace_request"))
         hex_id(rid,32);hex_id(job,32);hex_id(wid,32);hex_id(wkey)
+        request_id=req["request_id"]
+        need(type(request_id) is str and len(request_id)<=200 and
+             re.fullmatch(r"r1-[0-9a-f]+-[0-9a-f]{32}-[0-9a-f]{64}",request_id) and
+             hashlib.sha256(request_id.encode()).hexdigest()[:32]==job,"foreign shared job request identity")
         need(wid==wkey[:32],"foreign shared workspace identity")
         with self.store._locked(project,rid) as path:
             record=self.store._read_record(path,barrier=True)
@@ -498,7 +549,8 @@ class SharedExecution:
             if sidepath.exists() and action in ("observe","cleanup"):
                 historical=json.loads(sidepath.read_text())
                 need(historical["root_id"]==rid and historical["workspace_id"]==wid
-                     and historical["workspace_request"]==wkey and historical["peer"]==list(peer),
+                     and historical["workspace_request"]==wkey and historical["peer"]==list(peer)
+                     and historical["request_id"]==request_id,
                      "foreign shared job binding")
                 if historical.get("cleaned") is True:
                     self.authorize(project,record["binding"],peer)
@@ -529,7 +581,7 @@ class SharedExecution:
                                                   output_workspace_id=rid+"-output"))
             sidepath=self._side(path,job)
             common=dict(root_id=rid,workspace_id=wid,workspace_request=wkey,job_id=job,
-                        peer=list(peer))
+                        request_id=request_id,peer=list(peer))
             if sidepath.exists():
                 side=json.loads(sidepath.read_text())
                 need(all(side.get(k)==v for k,v in common.items()),"foreign shared job binding")
@@ -558,7 +610,8 @@ class SharedExecution:
                 method=getattr(backend,action)
                 result=method(project_root=project,job_id=job,request=translated,_peer=peer)
                 self._workspace_guard(project,record,w,peer)
-                return dict(result,request=side["request"],shared_binding=common)
+                return dict(result,request=side["request"],shared_binding={k:common[k] for k in
+                            ("root_id","workspace_id","workspace_request")},request_id=request_id)
             jobpath=path/"jobs"/(job+".json")
             info=json.loads(jobpath.read_text())
             if info.get("start_attempted") and not side.get("anchor_cleanup"):
@@ -568,6 +621,9 @@ class SharedExecution:
                 if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),last_live_io=side.get("last_live_io"),final_slice_io=side.get("final_slice_io"))
                 return self._observe(backend,project,record,w,job,info,side,sidepath,peer)
             if action=="cancel":
+                if req["expected_invocation_id"] is None and not info.get("start_attempted"):
+                    self._absent(project,info)
+                    return None
                 hex_id(req["expected_invocation_id"],32)
                 need(not side["cleaned"],"shared job already cleaned")
                 observed=self._observe(backend,project,record,w,job,info,side,sidepath,peer)
@@ -590,6 +646,8 @@ class SharedExecution:
                 final_slice=self._slice_sample(project,info)
                 if final_slice["available"] or "final_slice_io" not in side:
                     side["final_slice_io"]=final_slice
+                evidence=self._io_evidence(job,side.get("invocation_id"),final_slice)
+                if evidence is not None:side["cgroup_io"]=evidence
                 replace_json(sidepath,side)
             else:
                 self._absent(project,info)
@@ -622,12 +680,29 @@ class SharedExecution:
         sample["available"]=any(sample[k] is not None for k in ("devices","manager_read_bytes","manager_write_bytes"))
         return sample
 
+    @staticmethod
+    def _io_evidence(job,invocation,sample):
+        if not invocation or sample.get("devices") is None:return None
+        text="".join(device+" "+" ".join(k+"="+str(v) for k,v in sorted(values.items()))+"\\n"
+                     for device,values in sorted(sample["devices"].items()))
+        need(len(text)<=65536,"cgroup I/O evidence exceeds bounded record")
+        return dict(job_id=job,boot_id=boot_id(),invocation_id=invocation,io_stat=text)
+
     def _observe(self,backend,project,record,w,job,info,side,sidepath,peer):
         raw=backend.observe(project_root=project,job_id=job,
                             build_root_id=record["binding"]["root_id"],_peer=peer)
         if not raw.get("exists"):
-            # Missing unit is not proof of a successful start or exit.
-            # Only previously verified terminal readback permits cleanup.
+            # Missing unit is not proof of success. Only a previously verified
+            # terminal readback is accepted by this adapter; do not leak a
+            # less-specific isolated exit-hook result to the shared client.
+            raw.pop("terminal_evidence",None)
+            saved=side.get("terminal")
+            if saved and saved.get("invocation_id") and saved.get("boot_id")==boot_id():
+                inv=saved["invocation_id"]
+                raw.update(invocation_id=inv,terminal_evidence=dict(boot_id=saved["boot_id"],
+                    invocation_id=inv,ExecMainCode=saved["code"],ExecMainStatus=saved["status"],
+                    ExecMainExitTimestampMonotonic=saved["ended"],result=saved["result"]))
+                if side.get("cgroup_io"):raw["cgroup_io"]=side["cgroup_io"]
             return raw
         props=dict(raw["properties"])
         unit=info["unit_name"]
@@ -658,6 +733,9 @@ class SharedExecution:
         if raw.get("active_state") not in ("inactive","failed"):
             side["last_live_io"]=sample
         side["io"]=sample
+        evidence=self._io_evidence(job,inv,sample["retained_slice"])
+        if evidence is None:evidence=self._io_evidence(job,inv,sample)
+        if evidence is not None:side["cgroup_io"]=evidence
         if raw.get("active_state") in ("inactive","failed") and raw.get("cgroup_empty") is True:
             code,status,ended=(raw.get(k) for k in ("ExecMainCode","ExecMainStatus","ExecMainExitTimestampMonotonic"))
             journal=raw.get("journal_barrier",{}).get("status")
@@ -670,6 +748,7 @@ class SharedExecution:
             need(side.get("terminal",terminal)==terminal,"shared terminal evidence changed")
             side["terminal"]=terminal
         replace_json(sidepath,side)
+        if side.get("cgroup_io"):raw["cgroup_io"]=side["cgroup_io"]
         raw["shared_io"]=side["io"]
         raw["last_live_io"]=side.get("last_live_io")
         if "terminal" in side:raw["shared_terminal"]=side["terminal"]

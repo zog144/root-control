@@ -88,7 +88,6 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
                 shared=e.SharedExecution(systemd,f.store,approvals,ordinary)
                 daemon=RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared,
                                          socket_group_gid=uid or None)
-                daemon.build=ordinary
                 daemon.serve()
             except BaseException:
                 import traceback;traceback.print_exc()
@@ -151,8 +150,10 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
             if uid:
                 os.chown(p/"output/usr",uid,uid)
                 os.chown(p/"output/usr/bin",uid,uid)
-            wkey=s.digest(work);wid=wkey[:32];jid=f"{i+1:032x}"
-            common=dict(root_id=f.rid,workspace_id=wid,workspace_request=wkey,job_id=jid)
+            wkey=s.digest(work);wid=wkey[:32]
+            request_id=f"r1-123-{i+1:032x}-"+"a"*64
+            jid=hashlib.sha256(request_id.encode()).hexdigest()[:32]
+            common=dict(root_id=f.rid,workspace_id=wid,workspace_request=wkey,job_id=jid,request_id=request_id)
             command=dict(build_root_id=f.rid,source_workspace_id=wid+"-source",
                 output_workspace_id=wid+"-output",command=["/usr/bin/fixture",package,previous],
                 environment={"PATH":"/usr/bin"},working_directory="/image-build/source",
@@ -166,7 +167,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
             with pytest.raises(SystemdBackendError,match="start already attempted"):
                 rpc("shared_build_start",**common,request=command)
             release=dict(operation="workspace-release",root_id=f.rid,package=package,workspace_request=wkey)
-            with pytest.raises(SystemdBackendError,match="cleanup unproven"):call(release)
+            with pytest.raises(SystemdBackendError,match="cleanup unproven|mount in protected shared storage"):call(release)
             live=rpc("shared_build_observe",**common)
             assert live.get('child_identity',{}).get('euid')==uid
             assert live.get('child_identity',{}).get('egid')==uid
@@ -187,6 +188,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
                 time.sleep(.1)
             assert observed["shared_terminal"]["success"] is (not cancel)
             assert observed["properties"]
+            assert observed["cgroup_io"]["job_id"]==jid and observed["cgroup_io"]["invocation_id"]==observed["invocation_id"]
             assert dict(observed["properties"])["RootDirectory"]==str(f.root)
             assert rpc("shared_build_cleanup",**common) is True
             assert rpc("shared_build_cleanup",**common) is True
@@ -219,13 +221,12 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
             # Exercise the same bounded reference envelope for every delta
             # after the first, preserving the full logical request identity.
             if i:
-                raw=json.dumps(req,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
-                ref=dict(root_id=f.rid,bytes=len(raw),sha256=s.digest(req))
-                location=f.project/"state/image-build/attempts"/f.attempt/"shared-compilation/requests"/(ref["sha256"]+".json")
-                write(location,raw)
-                if uid:os.chmod(location,0o644)
-                integrated=rpc("shared_compilation_call",request_ref=ref,request_id=ref["sha256"])
-                assert rpc("shared_compilation_status",request_ref=ref,request_id=ref["sha256"])==integrated
+                raw=json.dumps(req["output_inventory"],sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+                compact={k:v for k,v in req.items() if k!="output_inventory"}
+                compact["inventory_ref"]=dict(kind="package-result-v1",rows_sha256=hashlib.sha256(raw).hexdigest(),
+                    rows_bytes=len(raw),rows_count=len(req["output_inventory"]))
+                integrated=rpc("shared_compilation_call",request=compact,request_id=s.digest(req))
+                assert rpc("shared_compilation_status",request=compact,request_id=s.digest(req))==integrated
             else:integrated=call(req)
             assert call(req)==integrated
             historical=rpc("shared_build_observe",**common)
@@ -241,7 +242,8 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
         final=call(dict(operation="release",root_id=f.rid,reason="complete",prefix=info["prefix"]))
         assert final["state"]=="released"
         status=rpc("shared_compilation_root_status",root_id=f.rid)
-        assert status["footprint_absent"] is True and not f.root.exists()
+        assert status["footprint_absent"] is True and status["cleanup_verified"] is True and not f.root.exists()
+        assert len(status["jobs"])==count and all(j["resources_released"] for j in status["jobs"])
         print("ZOG_SHARED_PID1_PASS",json.dumps(dict(count=count,uid=uid,interrupted=cut,last_job_io=terminal["io"],last_live_io=terminal["last_live_io"],final_slice_io=terminal["final_slice_io"],systemd=subprocess.check_output(
             ["systemctl","--version"],text=True).splitlines()[0],import_io=info["import_io"],
             integrations=info["integrations"],jobs=count),sort_keys=True))
@@ -250,3 +252,13 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
         for unit in units:
             subprocess.run(["systemctl","stop",unit],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             subprocess.run(["systemctl","reset-failed",unit],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        # Emergency fixture-only cleanup after assertions; never used as
+        # success evidence. Avoid rmtree traversing a still-mounted source.
+        anchor_root=approvals/"workspace-anchors"
+        if anchor_root.exists():
+            for target in sorted(anchor_root.rglob("*"),key=lambda p:len(p.parts),reverse=True):
+                if target.name in ("source","output") and os.path.ismount(target):
+                    subprocess.run(["umount",str(target)],check=True)
+                elif target.name in ("source","output"):
+                    # Same-device bind mounts are not always ismount().
+                    if e.SharedExecution._mount_row(target):subprocess.run(["umount",str(target)],check=True)
