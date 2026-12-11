@@ -51,9 +51,11 @@ int main(int argc, char **argv) {
 }
 """
 
-@pytest.mark.parametrize("count",[2,8])
-def test_actual_shared_pipeline(make,count):
+@pytest.mark.parametrize("count,uid,cut,cancel",[(2,0,True,False),(8,0,False,False),(2,65534,False,False),(2,0,False,True)])
+def test_actual_shared_pipeline(make,count,uid,cut,cancel):
     f=make()
+    if uid:
+        f.store.parent.chmod(0o755)
     f.open["package_order"]=["alpha","beta"]+[f"pkg{i}" for i in range(3,count+1)]
     c=f.project/"fixture.c";c.write_text(PROGRAM)
     subprocess.run(["gcc","-static","-O2",str(c),"-o",str(f.source/"usr/bin/fixture")],check=True)
@@ -62,36 +64,71 @@ def test_actual_shared_pipeline(make,count):
     save(f.source.parent/"manifest.json",f.manifest)
     f.open["compiler_manifest_identity"]=s.digest(f.manifest)
     approvals=f.store.parent/"approvals";approvals.mkdir(mode=0o700)
-    grant=dict(schema="zog-shared-execution-selection-v1",project=str(f.project),peer=[0,0],
-               selection=f.open,project_backing=e.backing_identity(f.project,(0,0)),
-               state_backing=e.backing_identity(f.project/"state",(0,0)),
+    grant=dict(schema="zog-shared-execution-selection-v1",project=str(f.project),peer=[uid,uid],
+               selection=f.open,project_backing=e.backing_identity(f.project,(uid,uid)),
+               state_backing=e.backing_identity(f.project/"state",(uid,uid)),
                generation_inode=s.inode(f.source.stat()))
     p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+"-"+f.rid+".json")
     save(p,grant);p.chmod(0o600)
     socketpath=f.store.parent/"control.sock"
-    pid=os.fork()
-    if pid==0:
-        try:
-            systemd=BusctlSystemdBackend()
-            ordinary=BuildBackend(systemd,directory=f.store.parent/"ordinary")
-            shared=e.SharedExecution(systemd,f.store,approvals,ordinary)
-            daemon=RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared)
-            daemon.build=ordinary
-            daemon.serve()
-        except BaseException:
-            import traceback;traceback.print_exc()
-            os._exit(71)
+    def start_daemon(interrupt=False):
+        socketpath.unlink(missing_ok=True)
+        pid=os.fork()
+        if pid==0:
+            try:
+                if interrupt:
+                    real_replace=os.replace
+                    def replace(src,dst,*args,**kwargs):
+                        result=real_replace(src,dst,*args,**kwargs)
+                        if Path(dst)==f.root/"usr/bin/alpha":os._exit(73)
+                        return result
+                    os.replace=replace
+                systemd=BusctlSystemdBackend()
+                ordinary=BuildBackend(systemd,directory=f.store.parent/"ordinary")
+                shared=e.SharedExecution(systemd,f.store,approvals,ordinary)
+                daemon=RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared,
+                                         socket_group_gid=uid or None)
+                daemon.build=ordinary
+                daemon.serve()
+            except BaseException:
+                import traceback;traceback.print_exc()
+                os._exit(71)
+        deadline=time.monotonic()+10
+        while not socketpath.exists():
+            assert time.monotonic()<deadline
+            time.sleep(.05)
+        return pid
+    pid=start_daemon(interrupt=cut)
     units=[]
     def rpc(op,*,shared=True,**kw):
         req=dict(operation=op,project_root=str(f.project),**kw)
         if shared:req["shared_contract"]=s.CONTRACT
-        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
-            conn.settimeout(60);conn.connect(str(socketpath));conn.sendall(encode(req))
-            result=decode(conn,deadline=time.monotonic()+60)
+        def exchange():
+            with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as conn:
+                conn.settimeout(60);conn.connect(str(socketpath));conn.sendall(encode(req))
+                return decode(conn,deadline=time.monotonic()+60)
+        if uid:
+            r,w=os.pipe();child=os.fork()
+            if child==0:
+                os.close(r)
+                try:
+                    os.setgroups([]);os.setgid(uid);os.setuid(uid)
+                    result=exchange()
+                    with os.fdopen(w,"w") as stream:json.dump(result,stream)
+                    os._exit(0)
+                except BaseException:
+                    os._exit(77)
+            os.close(w)
+            with os.fdopen(r) as stream:raw=stream.read()
+            assert os.waitstatus_to_exitcode(os.waitpid(child,0)[1])==0
+            result=json.loads(raw)
+        else:result=exchange()
         if not result["ok"]:raise SystemdBackendError(result["error"])
         return result.get("result")
     def call(req,peer=(0,0)):
         assert peer==(0,0)
+        if uid and req["operation"]=="workspace-open":
+            for label in ("source","output"):os.chown(req[label],uid,uid)
         return rpc("shared_compilation_call",request=req,request_id=s.digest(req))
     f.call=call
     try:
@@ -111,6 +148,9 @@ def test_actual_shared_pipeline(make,count):
         for i,package in enumerate(f.open["package_order"]):
             p,work,inputs=f.workspace(package)
             (p/"output/usr/bin").mkdir(parents=True)
+            if uid:
+                os.chown(p/"output/usr",uid,uid)
+                os.chown(p/"output/usr/bin",uid,uid)
             wkey=s.digest(work);wid=wkey[:32];jid=f"{i+1:032x}"
             common=dict(root_id=f.rid,workspace_id=wid,workspace_request=wkey,job_id=jid)
             command=dict(build_root_id=f.rid,source_workspace_id=wid+"-source",
@@ -128,9 +168,13 @@ def test_actual_shared_pipeline(make,count):
             release=dict(operation="workspace-release",root_id=f.rid,package=package,workspace_request=wkey)
             with pytest.raises(SystemdBackendError,match="cleanup unproven"):call(release)
             live=rpc("shared_build_observe",**common)
-            assert live.get('child_identity',{}).get('euid')==0
-            assert live.get('child_identity',{}).get('egid')==0
-            write(p/'source/proceed','go')
+            assert live.get('child_identity',{}).get('euid')==uid
+            assert live.get('child_identity',{}).get('egid')==uid
+            if cancel:
+                with pytest.raises(SystemdBackendError,match="cancel invocation differs"):
+                    rpc("shared_build_cancel",**common,expected_invocation_id="f"*32)
+                rpc("shared_build_cancel",**common,expected_invocation_id=live["invocation_id"])
+            else:write(p/'source/proceed','go')
             deadline=time.monotonic()+30
             while True:
                 try:observed=rpc("shared_build_observe",**common)
@@ -141,13 +185,14 @@ def test_actual_shared_pipeline(make,count):
                 if observed.get("shared_terminal"):break
                 assert time.monotonic()<deadline,observed
                 time.sleep(.1)
-            assert observed["shared_terminal"]["success"] is True
+            assert observed["shared_terminal"]["success"] is (not cancel)
             assert observed["properties"]
             assert dict(observed["properties"])["RootDirectory"]==str(f.root)
             assert rpc("shared_build_cleanup",**common) is True
             assert rpc("shared_build_cleanup",**common) is True
             terminal=rpc("shared_build_observe",**common)
-            assert terminal["terminal"]["success"] is True and "io" in terminal
+            assert terminal["terminal"]["success"] is (not cancel) and "io" in terminal
+            assert terminal["last_live_io"] is not None
             released=call(release)
             result=dict(inputs=inputs,outputs=rows(p/"output",False));result["identity"]=s.digest(result)
             save(p/"result.json",result)
@@ -156,7 +201,32 @@ def test_actual_shared_pipeline(make,count):
             req=dict(operation="integrate",root_id=f.rid,package=package,index=i,prefix=work["prefix"],
                 output=str(p/"output"),result_identity=result["identity"],output_inventory=result["outputs"],
                 replacement=replacement,workspace_release=s.digest(released))
-            integrated=call(req);assert call(req)==integrated
+            if cancel:
+                with pytest.raises(SystemdBackendError,match="successful terminal job evidence absent"):call(req)
+                assert call(dict(operation="release",root_id=f.rid,reason="abandoned"))["state"]=="released"
+                assert rpc("shared_compilation_root_status",root_id=f.rid)["footprint_absent"] is True
+                print("ZOG_SHARED_CANCEL_PASS",json.dumps(dict(uid=uid,io=terminal["io"],last_live_io=terminal["last_live_io"])))
+                return
+            if cut and i==0:
+                with pytest.raises((ConnectionError,OSError)):call(req)
+                assert os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])==73
+                pid=start_daemon()
+                pending=rpc("shared_compilation_status",request=req,request_id=s.digest(req))
+                assert pending["state"]=="pending"
+            # Exercise the same bounded reference envelope for every delta
+            # after the first, preserving the full logical request identity.
+            if i:
+                raw=json.dumps(req,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
+                ref=dict(root_id=f.rid,bytes=len(raw),sha256=s.digest(req))
+                location=f.project/"state/image-build/attempts"/f.attempt/"shared-compilation/requests"/(ref["sha256"]+".json")
+                write(location,raw)
+                if uid:os.chmod(location,0o644)
+                integrated=rpc("shared_compilation_call",request_ref=ref,request_id=ref["sha256"])
+                assert rpc("shared_compilation_status",request_ref=ref,request_id=ref["sha256"])==integrated
+            else:integrated=call(req)
+            assert call(req)==integrated
+            historical=rpc("shared_build_observe",**common)
+            assert historical["terminal"]==terminal["terminal"] and historical["io"]==terminal["io"]
             assert (f.root/"usr/bin"/package).read_text()==package
             assert (f.root/"usr/bin/compiler").stat().st_ino==original_inode
             previous=package
@@ -169,7 +239,7 @@ def test_actual_shared_pipeline(make,count):
         assert final["state"]=="released"
         status=rpc("shared_compilation_root_status",root_id=f.rid)
         assert status["footprint_absent"] is True and not f.root.exists()
-        print("ZOG_SHARED_PID1_PASS",json.dumps(dict(count=count,systemd=subprocess.check_output(
+        print("ZOG_SHARED_PID1_PASS",json.dumps(dict(count=count,uid=uid,interrupted=cut,last_job_io=terminal["io"],last_live_io=terminal["last_live_io"],systemd=subprocess.check_output(
             ["systemctl","--version"],text=True).splitlines()[0],import_io=info["import_io"],
             integrations=info["integrations"],jobs=count),sort_keys=True))
     finally:
