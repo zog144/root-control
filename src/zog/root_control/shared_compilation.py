@@ -78,7 +78,7 @@ def inventory(rows, hashes):
                  "invalid symlink target")
         need(path not in out, "duplicate inventory path")
         out[path] = row
-    need(list(out) == sorted(out), "noncanonical inventory order")
+    need(list(out) == sorted(out,key=PurePosixPath), "noncanonical inventory order")
     for path in out:
         parent = str(PurePosixPath(path).parent)
         need(parent == "." or out.get(parent, {}).get("kind") == "directory",
@@ -151,6 +151,14 @@ def directory(path, peer):
         os.close(fd)
 
 
+def unique(items):
+    out={}
+    for key,value in items:
+        need(key not in out,"duplicate shared metadata key")
+        out[key]=value
+    return out
+
+
 def read_json(path, peer, expected_mount):
     with directory(path.parent, peer) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -165,7 +173,7 @@ def read_json(path, peer, expected_mount):
             need(len(raw) == before.st_size and signature(before) == signature(os.fstat(fd))
                  == signature(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
                  "shared metadata changed")
-            return json.loads(raw)
+            return json.loads(raw,object_pairs_hook=unique)
         finally:
             os.close(fd)
 
@@ -269,6 +277,7 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
 
 
 def guarded_path(root, rel):
+    need(root.is_dir() and not root.is_symlink(),"foreign protected root")
     path = root / relative(rel)
     for p in reversed(path.relative_to(root).parents):
         if p == Path("."):
@@ -398,7 +407,13 @@ class SharedStore:
                 return record["receipts"][request_id]
             op = request.get("operation")
             if record["pending"] is not None:
-                need(record["pending"]["id"] == request_id, "shared mutation pending")
+                # Explicit abandonment of staging-only failure is safe: no
+                # root mutation has occurred, and release still proves quiet.
+                abandon_stage=(op=="release" and request.get("reason")=="abandoned"
+                               and record["pending"]["phase"]=="staging")
+                need(record["pending"]["id"] == request_id or abandon_stage, "shared mutation pending")
+            if record["state"]=="ready":
+                need(token(path/"root")==record["root_token"],"protected root identity changed")
             if op == "release":
                 return self._release(path, record, request, request_id)
             need(record["state"] == "ready", "shared root not ready")
@@ -465,7 +480,7 @@ class SharedStore:
         record = dict(schema=1,binding=request,peer=list(peer),project_identity=project_identity,
                       state="opening",pending=None,receipts={},prefix=[],workspace=None,
                       base=logical,rows=logical,packages=packages,base_packages=packages,
-                      tokens={},io=None)
+                      tokens={},io=None,integrations=[])
         self._save(path,record)
         record["io"] = snapshot(source,path/"root",rows,peer,backing,full=full,initial=True)
         need(read_json(source.parent/"manifest.json",peer,backing) == manifest,
@@ -475,8 +490,10 @@ class SharedStore:
                     "run/zog-journal","proc","sys","dev"):
             p=root/rel
             p.mkdir(mode=0o555)
+            p.chmod(0o555)
             synchronize_directory(p)
             synchronize_directory(p.parent)
+        record["root_token"]=token(root)
         record["tokens"]={rel:token(root/rel) for rel in logical}
         record["state"]="ready"
         return self._receipt(path,record,key,"ready")
@@ -504,6 +521,7 @@ class SharedStore:
              and prep["inputs"]["compilation_environment"]=="shared", "shared preparation differs")
         ids={}
         for label in ("source","output"):
+            no_mounts(Path(req[label]))
             with directory(Path(req[label]),peer) as fd:
                 need(mount_id(fd)==backing,"foreign workspace backing")
                 access(os.fstat(fd),peer,7)
@@ -554,6 +572,7 @@ class SharedStore:
         record["rows"]=pending["rows"]
         record["tokens"]=pending["tokens"]
         record["packages"]=pending["packages"]
+        record["integrations"].append(dict(request_id=key,package=req["package"],io=pending["delta_io"]))
         record["prefix"].append(dict(package=req["package"],result=req["result_identity"],
             integration=digest(dict(request_id=key,root_id=req["root_id"],state="integrated"))))
         record["workspace"]=None
@@ -616,6 +635,7 @@ class SharedStore:
             source=stage/"output"/rel
             if row["kind"]=="directory":
                 dest.mkdir(mode=immutable_mode(row))
+                dest.chmod(immutable_mode(row))
                 synchronize_directory(dest)
             elif rel==INFO:
                 need(row["kind"]=="file","Info directory not a regular file")
@@ -639,10 +659,17 @@ class SharedStore:
         # Complete preflight before mutating protected root. Repeated paths are
         # allowed only for planned inherited removal followed by addition.
         simulated=dict(record["tokens"])
+        touched=set()
         for op in operations:
             rel=op["path"]
             if rel in record["tokens"] and simulated.get(rel)==record["tokens"][rel]:
                 need(token(guarded_path(root,rel))==op["old"],"protected delta predecessor changed")
+            if rel not in touched and rel not in record["tokens"]:
+                # Only check actual names whose original ancestors exist.
+                parent=str(PurePosixPath(rel).parent)
+                if parent=="." or parent in record["tokens"] and record["rows"][parent]["kind"]=="directory":
+                    need(token(guarded_path(root,rel)) is None,"unrecorded destination collision")
+            touched.add(rel)
             need(simulated.get(rel)==op["old"],"inconsistent delta plan")
             if op["new"] is None:simulated.pop(rel)
             else:simulated[rel]=op["new"]
@@ -650,17 +677,29 @@ class SharedStore:
         synchronize_directory(path)
         packages[req["package"]]=dict(identity=req["result_identity"],outputs=req["output_inventory"])
         record["pending"].update(phase="applying",operations=operations,rows=rows,tokens=tokens,
-                                 packages=packages,delta_io=counts,next=0)
+                                 packages=packages,delta_io=counts,stage_token=token(stage))
         self._save(path,record)
 
     def _apply(self,path,pending):
         root=path/"root";stage=path/"delta"
-        # Cursor is written after each affected path and parent barriers.
-        # If exit occurs after rename/unlink but before cursor update, exact
-        # old/new inode tokens disambiguate the one interrupted operation.
-        record=json.loads((path/"record.json").read_text())
-        need(record["pending"]==pending,"delta journal changed")
-        for i in range(pending["next"],len(pending["operations"])):
+        need(token(stage)==pending["stage_token"],"delta staging identity changed")
+        # Small separate cursor, not a full inventory rewrite for every file.
+        # The plan is frozen by the durable applying record. A missing cursor
+        # means no mutation began, or the first operation needs reconciliation.
+        cursor=stage/"cursor.json"
+        plan_id=digest(pending)
+        if cursor.exists():
+            progress=json.loads(cursor.read_text())
+            fields(progress,"plan next")
+            need(progress["plan"]==plan_id and type(progress["next"]) is int
+                 and 0<=progress["next"]<=len(pending["operations"]),"foreign delta cursor")
+            with cursor.open("rb") as stream:os.fsync(stream.fileno())
+            synchronize_directory(stage)
+            start=progress["next"]
+        else:
+            start=0
+            replace_json(cursor,dict(plan=plan_id,next=0))
+        for i in range(start,len(pending["operations"])):
             op=pending["operations"][i]
             target=guarded_path(root,op["path"])
             old,new=op["old"],op["new"]
@@ -680,9 +719,7 @@ class SharedStore:
             need(token(target)==new,"delta readback differs")
             synchronize_directory(target.parent)
             synchronize_directory(stage)
-            pending["next"]=i+1
-            record["pending"]=pending
-            self._save(path,record)
+            replace_json(cursor,dict(plan=plan_id,next=i+1))
 
     def _release(self,path,record,req,key):
         reason=req.get("reason")
