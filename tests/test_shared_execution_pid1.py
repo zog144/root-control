@@ -66,7 +66,7 @@ def test_actual_shared_pipeline(make,count):
                selection=f.open,project_backing=e.backing_identity(f.project,(0,0)),
                state_backing=e.backing_identity(f.project/"state",(0,0)),
                generation_inode=s.inode(f.source.stat()))
-    p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+".json")
+    p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+"-"+f.rid+".json")
     save(p,grant);p.chmod(0o600)
     socketpath=f.store.parent/"control.sock"
     pid=os.fork()

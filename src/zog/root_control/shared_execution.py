@@ -116,10 +116,11 @@ class SharedExecution:
     def is_shared(op):
         return op in LIFECYCLE|JOBS
 
-    def grant(self,project,peer):
+    def grant(self,project,peer,root_id):
         # One owner-selected pipeline per Project. Selection is not a request
         # argument or a caller-authored file under Project state.
-        p=self.approvals/(hashlib.sha256(str(project).encode()).hexdigest()+".json")
+        hex_id(root_id,32)
+        p=self.approvals/(hashlib.sha256(str(project).encode()).hexdigest()+"-"+root_id+".json")
         st=p.lstat()
         need(stat.S_ISREG(st.st_mode) and st.st_uid==st.st_gid==0 and st.st_nlink==1
              and stat.S_IMODE(st.st_mode)==0o600,"unprotected shared execution grant")
@@ -127,20 +128,24 @@ class SharedExecution:
         g=read_json(p,(0,0),mid)
         fields(g,"schema project peer selection project_backing state_backing generation_inode")
         need(g["schema"]=="zog-shared-execution-selection-v1" and g["project"]==str(project)
-             and g["peer"]==list(peer),"foreign shared execution grant")
+             and g["peer"]==list(peer) and g["selection"]["root_id"]==root_id,
+             "foreign shared execution grant")
         need(g["project_backing"]==backing_identity(project,peer) and
              g["state_backing"]==backing_identity(project/"state",peer),
              "approved Project or STATE backing changed")
         return g
 
-    def backing_for(self,project,peer):
-        return self.grant(project,peer)["state_backing"]["mount_id"]
+    def backing_for(self,project,peer,root_id):
+        return self.grant(project,peer,root_id)["state_backing"]["mount_id"]
 
     def authorize(self,project,binding,peer):
-        g=self.grant(project,peer)
+        g=self.grant(project,peer,binding["root_id"])
         need(g["selection"]==binding,"shared execution selection differs")
-        # The protected approval, not caller manifest metadata, selects the
-        # generation. During the live lifecycle verify the exact named root.
+        return True
+
+    def verify_generation(self,project,binding,peer):
+        g=self.grant(project,peer,binding["root_id"])
+        need(g["selection"]==binding,"shared execution selection differs")
         with directory(Path(binding["compiler_root"]),peer) as fd:
             need(inode(os.fstat(fd))==g["generation_inode"] and
                  mount_id(fd)==g["state_backing"]["mount_id"],"approved compiler backing changed")
@@ -246,6 +251,7 @@ class SharedExecution:
             need(side.get("cleaned") is True and info.get("process_cleanup_complete") is True,
                  "shared job cleanup unproven")
             self._absent(project,info)
+            for p in side["workspace_paths"].values():no_mounts(Path(p))
             if workspace and side["workspace_request"]==workspace["id"]:
                 selected.append(side)
         # No orphan job records (e.g. interrupted or foreign writer).
@@ -263,7 +269,7 @@ class SharedExecution:
         hex_id(ref["root_id"],32);hex_id(ref["sha256"]);hex_id(request["request_id"])
         need(ref["sha256"]==request["request_id"] and type(ref["bytes"]) is int
              and 0<ref["bytes"]<=128*1024*1024,"invalid shared request reference")
-        grant=self.grant(project,peer)
+        grant=self.grant(project,peer,ref["root_id"])
         binding=grant["selection"]
         need(binding["root_id"]==ref["root_id"],"foreign referenced root")
         attempt=binding["attempt_id"]
@@ -297,12 +303,14 @@ class SharedExecution:
                 req=request["request"]
             key=request["request_id"]
             if op.endswith("_status"):
-                self.grant(project,peer)
+                self.grant(project,peer,req["root_id"])
                 return self.store.status(project,req,key,_peer=peer)
             if req.get("operation")=="open":
                 self.authorize(project,req,peer)
                 own=self._area(project)/req["root_id"]
-                if not own.exists():self._ordinary_quiet(project)
+                if not own.exists():
+                    self.verify_generation(project,req,peer)
+                    self._ordinary_quiet(project)
                 for area in self.store.directory.iterdir():
                     for path in area.iterdir():
                         if path!=own:
@@ -311,8 +319,7 @@ class SharedExecution:
             return self.store.call(project,req,key,_peer=peer)
         if op=="shared_compilation_root_status":
             fields(request,common+" root_id")
-            g=self.grant(project,peer)
-            need(g["selection"]["root_id"]==request["root_id"],"foreign root status")
+            g=self.grant(project,peer,request["root_id"])
             out=self.store.root_status(project,request["root_id"],_peer=peer)
             # Absent root without a retained tombstone is not prune authority.
             return out
@@ -332,7 +339,7 @@ class SharedExecution:
             no_mounts(p)
             with directory(p,peer) as fd:
                 need(inode(os.fstat(fd))==w["identities"][label] and
-                     mount_id(fd)==self.backing_for(project,peer),"workspace inode/backing changed")
+                     mount_id(fd)==self.backing_for(project,peer,record["binding"]["root_id"]),"workspace inode/backing changed")
 
     def job(self,project,req,action,peer):
         rid,job,wid,wkey=(req[k] for k in ("root_id","job_id","workspace_id","workspace_request"))
@@ -342,6 +349,22 @@ class SharedExecution:
             record=self.store._read_record(path,barrier=True)
             need(record["peer"]==list(peer) and record["project_root"]==str(project)
                  and record["binding"]["root_id"]==rid,"foreign shared execution identity")
+            sidepath=self._side(path,job)
+            # Retain historical readback and exact cleaned retry after the
+            # workspace is integrated or the root has been released.
+            if sidepath.exists() and action in ("observe","cleanup"):
+                historical=json.loads(sidepath.read_text())
+                need(historical["root_id"]==rid and historical["workspace_id"]==wid
+                     and historical["workspace_request"]==wkey and historical["peer"]==list(peer),
+                     "foreign shared job binding")
+                if historical.get("cleaned") is True:
+                    self.authorize(project,record["binding"],peer)
+                    info=json.loads((path/"jobs"/(job+".json")).read_text())
+                    self._absent(project,info)
+                    need(info.get("process_cleanup_complete") is True,"shared cleanup evidence differs")
+                    if action=="cleanup":return True
+                    return dict(exists=False,terminal=historical.get("terminal"),io=historical.get("io"),
+                                last_live_io=historical.get("last_live_io"))
             w=record["workspace"]
             need(w is not None and w["id"]==wkey,"foreign workspace request")
             self._workspace_guard(project,record,w,peer)
@@ -372,7 +395,8 @@ class SharedExecution:
                     raise SystemdBackendError("ordinary job identity reused")
                 unit=f"zog-{project.name}-build{job}"
                 self._absent(project,dict(unit_name=unit+".service",slice_name=unit+".slice"))
-                side=dict(common,request=req["request"],cleaned=False)
+                side=dict(common,request=req["request"],cleaned=False,
+                          workspace_paths={k:w["request"][k] for k in ("source","output")})
                 replace_json(sidepath,side)
             if action in ("prepare","start"):
                 need(wire==side["request"],"shared job request differs")

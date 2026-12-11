@@ -432,7 +432,7 @@ class SharedStore:
             backing = mount_id(fd)
             project_identity = inode(os.fstat(fd))
         if self.backing_for is not None:
-            backing = self.backing_for(project,peer)
+            backing = self.backing_for(project,peer,rid)
         with self._locked(project, rid) as path:
             record_path = path/"record.json"
             if not record_path.exists():
