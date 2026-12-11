@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import stat
+import time
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 import fcntl
@@ -206,6 +207,7 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
     Metadata policy deliberately cannot detect same-metadata content changes.
     The trusted Project writer fence remains required throughout.
     """
+    started=time.monotonic()
     expected = inventory(rows, full)
     seen = set()
     counts = dict(files=0, bytes_read=0, bytes_written=0, hash_bytes=0)
@@ -288,6 +290,7 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
     need(seen == set(expected), "missing shared input path")
     target.chmod(0o555)
     synchronize_directory(target)
+    counts["copy_elapsed_seconds"]=time.monotonic()-started
     return counts
 
 
@@ -371,14 +374,20 @@ class SharedStore:
         need(stat.S_IMODE(path.stat().st_mode) == 0o700, "shared store not private")
 
     @contextmanager
-    def _locked(self, project, rid):
+    def _locked(self, project, rid, *, readonly=False):
         need(os.geteuid() == 0 and os.getegid() == 0, "privileged shared store required")
         self._private(self.directory)
         area = self.directory / hashlib.sha256(str(project).encode()).hexdigest()
-        area.mkdir(mode=0o700, exist_ok=True)
+        if readonly and not area.exists() and not area.is_symlink():
+            yield None
+            return
+        if not readonly:area.mkdir(mode=0o700,exist_ok=True)
         self._private(area)
-        synchronize_directory(self.directory)
-        lock = os.open(area/"lock", os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW|os.O_CLOEXEC, 0o600)
+        if not readonly:synchronize_directory(self.directory)
+        if readonly and not (area/"lock").exists() and not (area/"lock").is_symlink():
+            yield None
+            return
+        lock = os.open(area/"lock", (os.O_RDONLY if readonly else os.O_RDWR|os.O_CREAT)|os.O_NOFOLLOW|os.O_CLOEXEC, 0o600)
         try:
             st = os.fstat(lock)
             need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
@@ -440,12 +449,75 @@ class SharedStore:
                 return self._integrate(project, path, record, request, request_id, peer, backing)
             raise SystemdBackendError("unsupported shared operation")
 
+    def status(self,project_root,request,request_id,*,_peer):
+        """Read-only exact operation status. No creation, replay or barriers."""
+        peer=authenticated_build_peer(_peer)
+        hex_id(request_id)
+        need(type(request) is dict and digest(request)==request_id,"shared request identity differs")
+        rid=request.get("root_id");hex_id(rid,32)
+        project=Path(project_root)
+        need(project.is_absolute() and project.resolve()==project,"foreign shared Project")
+        with directory(project,peer) as fd:project_identity=inode(os.fstat(fd))
+        result=dict(request_id=request_id,root_id=rid,state="unresolved",
+                    binding=dict(project_root=str(project),uid=peer[0],gid=peer[1]))
+        with self._locked(project,rid,readonly=True) as path:
+            # Missing area/lock does NOT independently prove absence.
+            if path is None:return result
+            if not path.exists():
+                result["state"]="absent"
+                return result
+            p=path/"record.json"
+            if not p.exists():return result
+            record=json.loads(p.read_text())
+            need(record["peer"]==list(peer) and record["project_identity"]==project_identity
+                 and record["project_root"]==str(project) and record["binding"]["root_id"]==rid,
+                 "shared root owner differs")
+            need(self.authorize(project,record["binding"],peer) is True,"shared selection not authorized")
+            if request_id in record["receipts"]:
+                # Receipt is historical, not current root execution admission.
+                return record["receipts"][request_id]
+            if (record["pending"] and record["pending"]["id"]==request_id
+                or record["state"]=="opening" and digest(record["binding"])==request_id):
+                result["state"]="pending"
+            return result
+
+    def root_status(self,project_root,root_id,*,_peer):
+        """Separate root/telemetry view: not an operation receipt or prune grant."""
+        peer=authenticated_build_peer(_peer);hex_id(root_id,32)
+        project=Path(project_root)
+        need(project.is_absolute() and project.resolve()==project,"foreign shared Project")
+        with directory(project,peer) as fd:project_identity=inode(os.fstat(fd))
+        out=dict(root_id=root_id,state="unresolved",footprint_absent=False)
+        with self._locked(project,root_id,readonly=True) as path:
+            if path is None:return out
+            if not path.exists():
+                out.update(state="absent",footprint_absent=True)
+                return out
+            p=path/"record.json"
+            if not p.exists():return out
+            record=json.loads(p.read_text())
+            need(record["peer"]==list(peer) and record["project_identity"]==project_identity
+                 and record["project_root"]==str(project) and record["binding"]["root_id"]==root_id,
+                 "shared root owner differs")
+            need(self.authorize(project,record["binding"],peer) is True,"shared selection not authorized")
+            out.update(state=record["state"],pending=record["pending"]["id"] if record["pending"] else None,
+                prefix=record["prefix"],import_io=record["io"],integrations=record["integrations"])
+            if record["state"]=="released":
+                out["footprint_absent"]=(all(token(path/n) is None for n in ("root","delta"))
+                    and self.quiet(record["binding"],record["workspace"],False) is True)
+            return out
+
     @staticmethod
     def _save(path, record):
         replace_json(path/"record.json", record)
 
+    @staticmethod
+    def _value(record,key,state):
+        return dict(request_id=key,root_id=record["binding"]["root_id"],state=state,
+                    binding=dict(project_root=record["project_root"],uid=record["peer"][0],gid=record["peer"][1]))
+
     def _receipt(self, path, record, key, state):
-        receipt = dict(request_id=key, root_id=record["binding"]["root_id"], state=state)
+        receipt = self._value(record,key,state)
         record["receipts"][key] = receipt
         record["pending"] = None
         self._save(path, record)
@@ -492,12 +564,13 @@ class SharedStore:
             inventory(projected(item["outputs"],full),full)
         path.mkdir(mode=0o700)
         synchronize_directory(path.parent)
-        record = dict(schema=1,binding=request,peer=list(peer),project_identity=project_identity,
+        record = dict(schema=1,binding=request,peer=list(peer),project_root=str(project),project_identity=project_identity,
                       state="opening",pending=None,receipts={},prefix=[],workspace=None,
                       base=logical,rows=logical,packages=packages,base_packages=packages,
                       tokens={},io=None,integrations=[])
         self._save(path,record)
         record["io"] = snapshot(source,path/"root",rows,peer,backing,full=full,initial=True)
+        record["io"]["completed_full_imports"]=1
         need(read_json(source.parent/"manifest.json",peer,backing) == manifest,
              "compiler manifest changed during import")
         root = path/"root"
@@ -553,7 +626,7 @@ class SharedStore:
         need(w is not None and w["released"] is None and req["package"]==w["request"]["package"]
              and req["workspace_request"]==w["id"],"foreign workspace release")
         need(self.quiet(record["binding"],w,False) is True,"shared job cleanup unproven")
-        w["released"]=digest(dict(request_id=key,root_id=req["root_id"],state="released"))
+        w["released"]=digest(self._value(record,key,"released"))
         return self._receipt(path,record,key,"released")
 
     def _integrate(self,project,path,record,req,key,peer,backing):
@@ -567,7 +640,7 @@ class SharedStore:
         need(self.quiet(record["binding"],w,True) is True,"successful terminal job evidence absent")
         pending=record["pending"]
         if pending is None:
-            record["pending"]=dict(id=key,phase="staging")
+            record["pending"]=dict(id=key,phase="staging",started_at=time.time())
             self._save(path,record)
         if record["pending"]["phase"]=="staging":
             output=Path(req["output"])
@@ -587,9 +660,11 @@ class SharedStore:
         record["rows"]=pending["rows"]
         record["tokens"]=pending["tokens"]
         record["packages"]=pending["packages"]
-        record["integrations"].append(dict(request_id=key,package=req["package"],io=pending["delta_io"]))
+        record["integrations"].append(dict(request_id=key,package=req["package"],io=dict(pending["delta_io"],
+            elapsed_seconds=max(0,time.time()-pending["started_at"]),
+            completed_path_barriers=2*len(pending["operations"]))))
         record["prefix"].append(dict(package=req["package"],result=req["result_identity"],
-            integration=digest(dict(request_id=key,root_id=req["root_id"],state="integrated"))))
+            integration=digest(self._value(record,key,"integrated"))))
         record["workspace"]=None
         receipt=self._receipt(path,record,key,"integrated")
         # Retain completed delta staging until next integration/release. A lost
@@ -611,10 +686,12 @@ class SharedStore:
             synchronize_directory(path)
         stage.mkdir(mode=0o700)
         counts=snapshot(Path(req["output"]),stage/"output",req["output_inventory"],peer,backing,full=full)
-        counts.update(info_bytes_read=0,info_bytes_written=0)
+        counts.update(info_bytes_read=0,info_bytes_written=0,removed_regular_bytes=0)
         operations=[]
         def remove(rel):
-            operations.append(dict(path=rel,old=tokens.pop(rel),new=None,slot=None))
+            previous=tokens.pop(rel)
+            if stat.S_ISREG(previous[2]):counts["removed_regular_bytes"]+=previous[3]
+            operations.append(dict(path=rel,old=previous,new=None,slot=None))
             rows.pop(rel)
         if inherited:
             owners={}
@@ -757,7 +834,7 @@ class SharedStore:
         self._save(path,record)
         for name in ("root","delta"):
             target=path/name
-            if target.exists():
+            if target.exists() or target.is_symlink():
                 need(not target.is_symlink(),"foreign protected shared root")
                 shutil.rmtree(target)
         synchronize_directory(path)
