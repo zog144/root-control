@@ -5,10 +5,12 @@ not a mechanism for callers to grant themselves a root service. The daemon
 constructor can inject this backend for disposable acceptance; main does not
 enable it and capabilities remain refused until the combined review.
 """
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 import stat
@@ -18,7 +20,7 @@ from zog.box_control.durability import replace_json, synchronize_directory
 from .build import (BuildBackend, INHERITED_BUILD_SCHEMA, authenticated_build_peer,
                     canonical_request)
 from .shared_compilation import (CONTRACT, SharedStore, directory, digest, fields,
-    hex_id, inode, mount_id, need, no_mounts, read_json, token)
+    access, hex_id, inode, mount_id, need, no_mounts, read_json, token)
 from .journal_barrier import boot_id
 from .systemd import SystemdBackendError
 
@@ -80,14 +82,15 @@ def io_sample(systemd,unit,group):
 
 class SharedFiniteBackend(BuildBackend):
     """Reuse PID1 execution, not isolated import/registration/release."""
-    def __init__(self,systemd,path,record,workspace,journal_barrier):
+    def __init__(self,systemd,path,record,workspace,journal_barrier,bind_paths=None):
         super().__init__(systemd,directory=path.parent,journal_barrier=journal_barrier)
         self.path,self.record,self.workspace=path,record,workspace
+        self.bind_paths=bind_paths
 
     def load(self,project_root,resource_id):
         need(str(project_root)==self.record["project_root"] and
              resource_id==self.record["binding"]["root_id"],"foreign shared finite root")
-        req=self.workspace["request"]
+        req=self.bind_paths or self.workspace["request"]
         return self.path,dict(schema=INHERITED_BUILD_SCHEMA,
             execution_identity=dict(zip(("uid","gid"),self.record["peer"])),
             intent=dict(source_directory=req["source"],output_directory=req["output"]))
@@ -242,9 +245,144 @@ class SharedExecution:
     def _side(path,job):
         return path/"shared-jobs"/(job+".json")
 
+    def _anchor_parent(self,path,job):
+        return self.approvals/"workspace-anchors"/path.parent.name/path.name/job
+
+    def _private_mkdir(self,path):
+        if not path.exists() and not path.is_symlink():
+            self._private_mkdir(path.parent)
+            path.mkdir(mode=0o700)
+            synchronize_directory(path.parent)
+        self.store._private(path)
+
+    @staticmethod
+    def _mount_row(path):
+        matches=[]
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            row=line.split()
+            point=Path(re.sub(r"\\([0-7]{3})",lambda m:chr(int(m[1],8)),row[4]))
+            need(path not in point.parents,"nested mount in workspace anchor")
+            if point==path:matches.append(row)
+        need(len(matches)<=1,"stacked workspace anchor mount")
+        return matches[0] if matches else None
+
+    def _check_anchor(self,item,*,allow_absent=False):
+        path=Path(item["path"])
+        row=self._mount_row(path)
+        if row is None:
+            need(allow_absent,"workspace anchor mount absent")
+            return None
+        fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
+        try:
+            mid=mount_id(fd)
+            need(inode(os.fstat(fd))==item["inode"] and mid==int(row[0])
+                 and item["mount_id"] in (None,mid),"workspace anchor identity differs")
+            return mid
+        finally:os.close(fd)
+
+    @staticmethod
+    def _mount_namespace():
+        # PID1 must resolve the exact same protected mount anchors. Do not
+        # assume private-daemon namespaces or shared propagation are safe.
+        need(inode(os.stat("/proc/self/ns/mnt"))==inode(os.stat("/proc/1/ns/mnt")),
+             "daemon and PID1 mount namespaces differ")
+
+    @staticmethod
+    def _bind_fd(fd,target):
+        libc=ctypes.CDLL(None,use_errno=True)
+        mount=libc.mount
+        mount.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_char_p,ctypes.c_ulong,ctypes.c_void_p]
+        mount.restype=ctypes.c_int
+        if mount(os.fsencode(f"/proc/self/fd/{fd}"),os.fsencode(target),None,4096,None):
+            error=ctypes.get_errno()
+            raise OSError(error,os.strerror(error))
+
+    def _ensure_anchors(self,project,path,record,w,job,side,sidepath,peer):
+        self._mount_namespace()
+        parent=self._anchor_parent(path,job)
+        expected={label:dict(path=str(parent/label),inode=w["identities"][label],mount_id=None)
+                  for label in ("source","output")}
+        if "anchors" not in side:
+            need(not parent.exists() and not parent.is_symlink(),"unrecorded workspace anchor")
+            side["anchors"]=expected
+            replace_json(sidepath,side)
+        anchors=side["anchors"]
+        need(set(anchors)==set(expected) and all(
+             anchors[k]["path"]==v["path"] and anchors[k]["inode"]==v["inode"]
+             for k,v in expected.items()),"foreign workspace anchor intent")
+        need(not side.get("anchor_cleanup"),"workspace anchor cleanup begun")
+        self._private_mkdir(parent)
+        need(set(p.name for p in parent.iterdir())<=set(expected),"foreign anchor entry")
+        backing=self.backing_for(project,peer,record["binding"]["root_id"])
+        for label,item in anchors.items():
+            target=Path(item["path"])
+            mid=self._check_anchor(item,allow_absent=True)
+            if mid is None:
+                need(item["mount_id"] is None,"recorded workspace anchor disappeared")
+                self._private_mkdir(target)
+                need(not any(target.iterdir()),"nonempty workspace anchor")
+                with directory(Path(w["request"][label]),peer) as fd:
+                    need(inode(os.fstat(fd))==item["inode"] and mount_id(fd)==backing,
+                         "workspace backing changed before bind")
+                    access(os.fstat(fd),peer,7)
+                    self._bind_fd(fd,target)
+                mid=self._check_anchor(item)
+            item["mount_id"]=mid
+            replace_json(sidepath,side)
+        return {k:v["path"] for k,v in anchors.items()}
+
+    def _anchor_bindings(self,path,job,side):
+        parent=self._anchor_parent(path,job)
+        anchors=side.get("anchors")
+        need(type(anchors) is dict and set(anchors)=={"source","output"},"shared anchor intent absent")
+        for label,item in anchors.items():
+            need(item["path"]==str(parent/label) and item["mount_id"] is not None,
+                 "foreign workspace anchor")
+            self._check_anchor(item)
+        return {k:v["path"] for k,v in anchors.items()}
+
+    def _drop_anchors(self,path,job,side,sidepath):
+        self._mount_namespace()
+        parent=self._anchor_parent(path,job)
+        anchors=side.get("anchors",{})
+        if not anchors:
+            need(not parent.exists() and not parent.is_symlink(),"unrecorded workspace anchor")
+            return
+        need(set(anchors)=={"source","output"},"invalid anchor cleanup intent")
+        if not side.get("anchor_cleanup"):
+            side["anchor_cleanup"]=True
+            replace_json(sidepath,side)
+        for label,item in anchors.items():
+            target=parent/label
+            need(item["path"]==str(target),"foreign workspace anchor cleanup")
+            if self._check_anchor(item,allow_absent=True) is not None:
+                libc=ctypes.CDLL(None,use_errno=True)
+                umount=libc.umount2
+                umount.argtypes=[ctypes.c_char_p,ctypes.c_int]
+                umount.restype=ctypes.c_int
+                if umount(os.fsencode(target),0):
+                    error=ctypes.get_errno()
+                    raise OSError(error,os.strerror(error))
+            no_mounts(target)
+            if target.exists() or target.is_symlink():
+                self.store._private(target)
+                need(not any(target.iterdir()),"nonempty retired anchor")
+                target.rmdir();synchronize_directory(parent)
+        for p in (parent,parent.parent,parent.parent.parent):
+            if not p.exists():continue
+            self.store._private(p)
+            if any(p.iterdir()):break
+            p.rmdir();synchronize_directory(p.parent)
+
+    def _anchors_absent(self,path):
+        parent=self.approvals/"workspace-anchors"/path.parent.name/path.name
+        no_mounts(parent)
+        need(not parent.exists() and not parent.is_symlink(),"workspace anchors retained")
+
     def quiet(self,binding,workspace,success):
         project=project_of(binding);path=self._area(project)/binding["root_id"]
         no_mounts(path)
+        self._anchors_absent(path)
         if workspace:
             for label in ("source","output"):no_mounts(Path(workspace["request"][label]))
         selected=[]
@@ -366,13 +504,19 @@ class SharedExecution:
                     self.authorize(project,record["binding"],peer)
                     info=json.loads((path/"jobs"/(job+".json")).read_text())
                     self._absent(project,info)
+                    anchor=self._anchor_parent(path,job)
+                    no_mounts(anchor)
+                    need(not anchor.exists() and not anchor.is_symlink(),"cleaned anchor retained")
                     need(info.get("process_cleanup_complete") is True,"shared cleanup evidence differs")
                     if action=="cleanup":return True
                     return dict(exists=False,terminal=historical.get("terminal"),io=historical.get("io"),
                                 last_live_io=historical.get("last_live_io"),final_slice_io=historical.get("final_slice_io"))
             w=record["workspace"]
             need(w is not None and w["id"]==wkey,"foreign workspace request")
-            self._workspace_guard(project,record,w,peer)
+            self.authorize(project,record["binding"],peer)
+            need(w["released"] is None and record["state"]=="ready" and record["pending"] is None,
+                 "shared workspace not executable")
+            if action in ("prepare","start"):self._workspace_guard(project,record,w,peer)
             need(token(path/"root")==record["root_token"],"shared root replaced")
             backend=SharedFiniteBackend(self.systemd,path,record,w,self.journal_barrier)
             if action in ("prepare","start"):
@@ -406,12 +550,20 @@ class SharedExecution:
             if action in ("prepare","start"):
                 need(wire==side["request"],"shared job request differs")
                 need(not side["cleaned"],"shared job already cleaned")
+                if action=="start":
+                    saved=json.loads((path/"jobs"/(job+".json")).read_text())
+                    need(not saved.get("start_attempted"),"build start already attempted; inspect existing job")
+                    bind=self._ensure_anchors(project,path,record,w,job,side,sidepath,peer)
+                    backend=SharedFiniteBackend(self.systemd,path,record,w,self.journal_barrier,bind)
                 method=getattr(backend,action)
                 result=method(project_root=project,job_id=job,request=translated,_peer=peer)
                 self._workspace_guard(project,record,w,peer)
                 return dict(result,request=side["request"],shared_binding=common)
             jobpath=path/"jobs"/(job+".json")
             info=json.loads(jobpath.read_text())
+            if info.get("start_attempted") and not side.get("anchor_cleanup"):
+                bind=self._anchor_bindings(path,job,side)
+                backend=SharedFiniteBackend(self.systemd,path,record,w,self.journal_barrier,bind)
             if action=="observe":
                 if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),last_live_io=side.get("last_live_io"),final_slice_io=side.get("final_slice_io"))
                 return self._observe(backend,project,record,w,job,info,side,sidepath,peer)
@@ -449,7 +601,8 @@ class SharedExecution:
                 return False
             self._absent(project,info)
             no_mounts(path)
-            self._workspace_guard(project,record,w,peer)
+            self._drop_anchors(path,job,side,sidepath)
+            self.authorize(project,record["binding"],peer)
             side["cleaned"]=True
             replace_json(sidepath,side)
             return True
@@ -479,12 +632,18 @@ class SharedExecution:
         props=dict(raw["properties"])
         unit=info["unit_name"]
         need(raw.get("transient") is True and not raw.get("drop_in_paths") and
-             props["BindPaths"]==[[w["request"]["source"],"/image-build/source"],
-                                  [w["request"]["output"],"/image-build/output"]],
+             props["BindPaths"]==[[side["anchors"]["source"]["path"],"/image-build/source"],
+                                  [side["anchors"]["output"]["path"],"/image-build/output"]],
              "shared service bind/identity differs")
         inv=raw.get("invocation_id");hex_id(inv,32);need(inv!="0"*32,"missing invocation")
         need(side.get("invocation_id",inv)==inv,"shared job invocation replaced")
         side["invocation_id"]=inv
+        child=raw.get("child_identity")
+        if child:
+            root=Path("/proc")/str(child["pid"])/"root"
+            need(inode(root.stat())==record["root_token"][:2] and
+                 all(inode((root/"image-build"/label).stat())==side["anchors"][label]["inode"]
+                     for label in ("source","output")),"live shared mount identity differs")
         obj=self.systemd._get_unit_path(unit)
         need(obj is not None,"shared service disappeared during readback")
         service="org.freedesktop.systemd1.Service"
