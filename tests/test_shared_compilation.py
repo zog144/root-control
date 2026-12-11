@@ -50,7 +50,7 @@ class Fixture:
             workspace_admit=lambda *_:True,
             quiet=lambda binding,workspace,success:self.cleaned and (not success or self.success))
         self.pipeline="a"*32;self.attempt="image-"+"b"*32
-        inputs=dict(kind="toolchain",integrity_policy="full")
+        inputs=dict(kind="toolchain",stage=2,integrity_policy="full")
         self.generation=s.digest(inputs)
         self.source=self.project/"state/image-build/generations"/self.generation/"root"
         write(self.source/"usr/bin/compiler",b"C"*8192)
@@ -61,7 +61,7 @@ class Fixture:
         self.original=rows(self.source,True)
         old=[r for r in self.original if r["path"] in ("usr","usr/bin","usr/bin/old")]
         rec=dict(inputs={"package":"old"},outputs=old);rec["identity"]=s.digest(rec)
-        self.manifest=dict(schema=2,generation=self.generation,inputs=inputs,
+        self.manifest=dict(schema=2,generation=self.generation,kind="toolchain",stage=2,self_hosted=True,inputs=inputs,
                            outputs=self.original,packages={"alpha":rec})
         save(self.source.parent/"manifest.json",self.manifest)
         self.rid=s.digest(dict(pipeline=self.pipeline,attempt=self.attempt,contract=s.CONTRACT))[:32]
@@ -129,6 +129,7 @@ def test_single_import_two_deltas_and_release(make,policy,monkeypatch):
     assert f.root.is_dir() and f.root!=f.source
     first=f.record()["io"]
     expected=sum((f.source/r["path"]).stat().st_size for r in f.original if r["kind"]=="file")
+    assert first["completed_full_imports"]==1
     assert first["bytes_read"]==first["bytes_written"]==expected
     assert first["hash_bytes"]==(expected if f.full else 0)
     compiler=(f.root/"usr/bin/compiler").stat()
@@ -149,10 +150,13 @@ def test_single_import_two_deltas_and_release(make,policy,monkeypatch):
     assert (f.root/s.INFO).read_text()==s.compose_info((f.source/s.INFO).read_text(),
              HEADER+"* alpha: (alpha). New.\n",HEADER+"* beta: (beta). New.\n")
     assert len(f.record()["integrations"])==2
+    assert f.record()["integrations"][0]["io"]["removed_regular_bytes"]==3
+    assert all(x["io"]["completed_path_barriers"]>0 for x in f.record()["integrations"])
     assert rows(f.source,True)==f.original
     release=dict(operation="release",root_id=f.rid,reason="complete",prefix=f.record()["prefix"])
     r=f.call(release);assert f.call(release)==r and not f.root.exists()
     assert f.call(f.open)==opened
+    assert f.backend.root_status(str(f.project),f.rid,_peer=(0,0))["footprint_absent"] is True
     assert rows(f.source,True)==f.original
 
 
@@ -178,6 +182,7 @@ def test_actual_exit_and_exact_delta_retry(make,cut,monkeypatch):
         os._exit(75)
     assert os.waitstatus_to_exitcode(os.waitpid(pid,0)[1])==73
     assert f.record()["pending"]["phase"]=="applying"
+    assert f.backend.status(str(f.project),req,s.digest(req),_peer=(0,0))["state"]=="pending"
     assert f.record()["prefix"]==[]
     with pytest.raises(SystemdBackendError,match="mutation pending"):
         f.call(dict(operation="release",root_id=f.rid,reason="abandoned"))
@@ -234,3 +239,43 @@ def test_same_device_bind_substitution_refused(make):
             f.call(f.open)
         assert f.record()["state"]=="opening"
     finally:subprocess.run(["umount",str(p)],check=True)
+
+
+def test_status_absence_receipts_and_telemetry_without_creation(make):
+    f=make()
+    def status(req):return f.backend.status(str(f.project),req,s.digest(req),_peer=(0,0))
+    assert status(f.open)["state"]=="absent"
+    assert list(f.store.iterdir())==[]
+    opened=f.call(f.open)
+    assert status(f.open)==opened
+    assert opened["binding"]==dict(project_root=str(f.project),uid=0,gid=0)
+    req=f.result("alpha")
+    assert status(req)["state"]=="absent"
+    receipt=f.call(req)
+    before=(f.path/"record.json").read_bytes()
+    assert status(req)==receipt
+    info=f.backend.root_status(str(f.project),f.rid,_peer=(0,0))
+    assert info["import_io"]["completed_full_imports"]==1
+    assert len(info["integrations"])==1
+    assert not info["footprint_absent"]
+    assert (f.path/"record.json").read_bytes()==before
+
+
+def test_eight_package_storage_import_count_independent_of_package_count(make,monkeypatch):
+    f=make()
+    f.open["package_order"]=["alpha","beta"]+[f"pkg{i}" for i in range(3,9)]
+    calls=[]
+    orig=s.snapshot
+    def copy(source,*args,**kwargs):
+        calls.append(source)
+        return orig(source,*args,**kwargs)
+    monkeypatch.setattr(s,"snapshot",copy)
+    f.call(f.open)
+    for package in f.open["package_order"]:f.call(f.result(package))
+    record=f.record()
+    assert record["io"]["completed_full_imports"]==1
+    assert len(record["integrations"])==8
+    assert len(calls)==9 and calls.count(f.source)==1
+    assert record["io"]["hash_bytes"]==0
+    assert all(r["io"]["hash_bytes"]==0 for r in record["integrations"])
+    assert rows(f.source,True)==f.original
