@@ -69,8 +69,9 @@ def io_sample(systemd,unit,group):
             out["devices"]=devices
     obj=systemd._get_unit_path(unit)
     if obj is not None:
+        interface="org.freedesktop.systemd1."+("Slice" if unit.endswith(".slice") else "Service")
         for prop,key in (("IOReadBytes","manager_read_bytes"),("IOWriteBytes","manager_write_bytes")):
-            value=systemd._get_property(obj,"org.freedesktop.systemd1.Service",prop,optional=True)
+            value=systemd._get_property(obj,interface,prop,optional=True)
             if type(value) is int and 0<=value<2**64-1:
                 out[key]=value
     out["sampled_at"]=time.time()
@@ -93,6 +94,10 @@ class SharedFiniteBackend(BuildBackend):
 
     def additional_start_properties(self):
         return {"IOAccounting":("b",True)}
+
+    def start_job_slice(self,project_root,slice_name):
+        self.systemd.start_slice(project_root=project_root,slice_name=slice_name,
+                                 description="Zog shared finite job",io_accounting=True)
 
     def register(self,**kwargs):
         raise SystemdBackendError("shared finite backend cannot import")
@@ -364,7 +369,7 @@ class SharedExecution:
                     need(info.get("process_cleanup_complete") is True,"shared cleanup evidence differs")
                     if action=="cleanup":return True
                     return dict(exists=False,terminal=historical.get("terminal"),io=historical.get("io"),
-                                last_live_io=historical.get("last_live_io"))
+                                last_live_io=historical.get("last_live_io"),final_slice_io=historical.get("final_slice_io"))
             w=record["workspace"]
             need(w is not None and w["id"]==wkey,"foreign workspace request")
             self._workspace_guard(project,record,w,peer)
@@ -408,7 +413,7 @@ class SharedExecution:
             jobpath=path/"jobs"/(job+".json")
             info=json.loads(jobpath.read_text())
             if action=="observe":
-                if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),last_live_io=side.get("last_live_io"))
+                if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),last_live_io=side.get("last_live_io"),final_slice_io=side.get("final_slice_io"))
                 return self._observe(backend,project,record,w,job,info,side,sidepath,peer)
             if action=="cancel":
                 hex_id(req["expected_invocation_id"],32)
@@ -426,6 +431,14 @@ class SharedExecution:
                 self._observe(backend,project,record,w,job,info,side,sidepath,peer)
                 side=json.loads(sidepath.read_text())
                 need("terminal" in side,"shared terminal evidence unresolved")
+                # A service cgroup may disappear on exit. Its dedicated active
+                # slice is retained until cleanup; sample cumulative subtree
+                # counters before any stop/release. Keep earlier evidence if
+                # an interrupted cleanup already removed that slice.
+                final_slice=self._slice_sample(project,info)
+                if final_slice["available"] or "final_slice_io" not in side:
+                    side["final_slice_io"]=final_slice
+                replace_json(sidepath,side)
             else:
                 self._absent(project,info)
                 side["terminal"]=dict(success=False,reason="not-started")
@@ -440,6 +453,21 @@ class SharedExecution:
             side["cleaned"]=True
             replace_json(sidepath,side)
             return True
+
+    def _slice_sample(self,project,info):
+        unit=info["slice_name"]
+        observed=self.systemd.observe(project_root=project,unit_name=unit)
+        if not observed["exists"]:
+            return dict(cgroup=None,devices=None,manager_read_bytes=None,manager_write_bytes=None,
+                        sampled_at=time.time(),available=False)
+        need(observed.get("transient") is True and not observed.get("drop_in_paths"),
+             "shared job slice identity differs")
+        obj=self.systemd._get_unit_path(unit)
+        need(obj is not None and self.systemd._get_property(obj,"org.freedesktop.systemd1.Slice","IOAccounting") is True,
+             "shared job slice accounting differs")
+        sample=io_sample(self.systemd,unit,observed.get("control_group"))
+        sample["available"]=any(sample[k] is not None for k in ("devices","manager_read_bytes","manager_write_bytes"))
+        return sample
 
     def _observe(self,backend,project,record,w,job,info,side,sidepath,peer):
         raw=backend.observe(project_root=project,job_id=job,
@@ -467,6 +495,7 @@ class SharedExecution:
         for key,value in expected.items():
             need(self.systemd._get_property(obj,service,key)==value,"shared property differs: "+key)
         sample=io_sample(self.systemd,unit,raw.get("control_group"))
+        sample["retained_slice"]=self._slice_sample(project,info)
         if raw.get("active_state") not in ("inactive","failed"):
             side["last_live_io"]=sample
         side["io"]=sample

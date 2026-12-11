@@ -8,6 +8,7 @@ on:
       - 'src/zog/root_control/shared_execution.py'
       - 'src/zog/root_control/build.py'
       - 'src/zog/root_control/daemon.py'
+      - 'src/zog/root_control/systemd.py'
       - '.github/workflows/shared-compilation-source.yml'
   push:
     branches: [regular/shared-development-root-20261211]
@@ -18,6 +19,7 @@ on:
       - 'src/zog/root_control/shared_execution.py'
       - 'src/zog/root_control/build.py'
       - 'src/zog/root_control/daemon.py'
+      - 'src/zog/root_control/systemd.py'
       - '.github/workflows/shared-compilation-source.yml'
 permissions:
   contents: read

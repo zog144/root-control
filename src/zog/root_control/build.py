@@ -482,6 +482,9 @@ class BuildBackend:
         synchronize_directory(path)
         return node
 
+    def start_job_slice(self,project_root,slice_name):
+        self.systemd.start_slice(project_root=project_root,slice_name=slice_name,description='Zog build job')
+
     def additional_start_properties(self):
         """Shared execution may add accounting, never weaken isolation."""
         return {}
@@ -522,7 +525,7 @@ class BuildBackend:
             raise SystemdBackendError('prepared journal barrier requires enabled broker')
         info['start_attempted'] = True
         replace_json(job_path, info)
-        self.systemd.start_slice(project_root=project_root, slice_name=info['slice_name'], description='Zog build job')
+        self.start_job_slice(project_root,info['slice_name'])
         r = info['request']; bind = registration['intent']
         # Fixed security policy; callers cannot weaken these properties.
         values = {

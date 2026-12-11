@@ -193,6 +193,9 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
             terminal=rpc("shared_build_observe",**common)
             assert terminal["terminal"]["success"] is (not cancel) and "io" in terminal
             assert terminal["last_live_io"] is not None
+            assert terminal["final_slice_io"]["available"] is True
+            assert terminal["final_slice_io"]["cgroup"].endswith(prepared["slice_name"])
+            assert terminal["final_slice_io"]["devices"] is not None
             released=call(release)
             result=dict(inputs=inputs,outputs=rows(p/"output",False));result["identity"]=s.digest(result)
             save(p/"result.json",result)
@@ -205,7 +208,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
                 with pytest.raises(SystemdBackendError,match="successful terminal job evidence absent"):call(req)
                 assert call(dict(operation="release",root_id=f.rid,reason="abandoned"))["state"]=="released"
                 assert rpc("shared_compilation_root_status",root_id=f.rid)["footprint_absent"] is True
-                print("ZOG_SHARED_CANCEL_PASS",json.dumps(dict(uid=uid,io=terminal["io"],last_live_io=terminal["last_live_io"])))
+                print("ZOG_SHARED_CANCEL_PASS",json.dumps(dict(uid=uid,io=terminal["io"],last_live_io=terminal["last_live_io"],final_slice_io=terminal["final_slice_io"])))
                 return
             if cut and i==0:
                 with pytest.raises((ConnectionError,OSError)):call(req)
@@ -239,7 +242,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel):
         assert final["state"]=="released"
         status=rpc("shared_compilation_root_status",root_id=f.rid)
         assert status["footprint_absent"] is True and not f.root.exists()
-        print("ZOG_SHARED_PID1_PASS",json.dumps(dict(count=count,uid=uid,interrupted=cut,last_job_io=terminal["io"],last_live_io=terminal["last_live_io"],systemd=subprocess.check_output(
+        print("ZOG_SHARED_PID1_PASS",json.dumps(dict(count=count,uid=uid,interrupted=cut,last_job_io=terminal["io"],last_live_io=terminal["last_live_io"],final_slice_io=terminal["final_slice_io"],systemd=subprocess.check_output(
             ["systemctl","--version"],text=True).splitlines()[0],import_io=info["import_io"],
             integrations=info["integrations"],jobs=count),sort_keys=True))
     finally:
