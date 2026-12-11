@@ -196,6 +196,13 @@ class SharedExecution:
                     info=json.loads(job.read_text())
                     need(info.get("process_cleanup_complete") is True,"ordinary build job retained")
                     self._absent(project,info)
+        output=self.systemd._run(["busctl","--system","--json=short","call",
+            "org.freedesktop.systemd1","/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager","ListUnitsByPatterns","asas",
+            "0","1","zog-"+Path(project).name+"-*"])
+        decoded=json.loads(output)
+        need(decoded.get("type")=="a(ssssssouso)" and decoded.get("data")==[[]],
+             "Project systemd units retained")
         return True
 
     def _absent(self,project,info):
@@ -268,8 +275,8 @@ class SharedExecution:
                 return self.store.status(project,req,key,_peer=peer)
             if req.get("operation")=="open":
                 self.authorize(project,req,peer)
-                self._ordinary_quiet(project)
                 own=self._area(project)/req["root_id"]
+                if not own.exists():self._ordinary_quiet(project)
                 for area in self.store.directory.iterdir():
                     for path in area.iterdir():
                         if path!=own:
@@ -314,6 +321,14 @@ class SharedExecution:
             self._workspace_guard(project,record,w,peer)
             need(token(path/"root")==record["root_token"],"shared root replaced")
             backend=SharedFiniteBackend(self.systemd,path,record,w,self.journal_barrier)
+            if action in ("prepare","start"):
+                wire=req["request"]
+                need(type(wire) is dict and wire.get("build_root_id")==rid and
+                     wire.get("source_workspace_id")==wid+"-source" and
+                     wire.get("output_workspace_id")==wid+"-output" and
+                     "device_profile" not in wire,"shared job request differs")
+                translated=canonical_request(dict(wire,source_workspace_id=rid+"-source",
+                                                  output_workspace_id=rid+"-output"))
             sidepath=self._side(path,job)
             common=dict(root_id=rid,workspace_id=wid,workspace_request=wkey,job_id=job,
                         peer=list(peer))
@@ -327,27 +342,23 @@ class SharedExecution:
                     for other in area.iterdir():
                         need(not self._side(other,job).exists(),"shared job identity reused")
                 # Ensure no existing unit/slice can be mistaken for this job.
+                for other in self.ordinary.area(project).glob("*/jobs/"+job+".json"):
+                    raise SystemdBackendError("ordinary job identity reused")
                 unit=f"zog-{project.name}-build{job}"
                 self._absent(project,dict(unit_name=unit+".service",slice_name=unit+".slice"))
                 side=dict(common,request=req["request"],cleaned=False)
                 replace_json(sidepath,side)
             if action in ("prepare","start"):
-                wire=req["request"]
-                need(wire==side["request"] and wire.get("build_root_id")==rid and
-                     wire.get("source_workspace_id")==wid+"-source" and
-                     wire.get("output_workspace_id")==wid+"-output" and
-                     "device_profile" not in wire,"shared job request differs")
-                translated=canonical_request(dict(wire,source_workspace_id=rid+"-source",
-                                                  output_workspace_id=rid+"-output"))
+                need(wire==side["request"],"shared job request differs")
                 need(not side["cleaned"],"shared job already cleaned")
                 method=getattr(backend,action)
                 result=method(project_root=project,job_id=job,request=translated,_peer=peer)
                 self._workspace_guard(project,record,w,peer)
-                return result
+                return dict(result,request=side["request"],shared_binding=common)
             jobpath=path/"jobs"/(job+".json")
             info=json.loads(jobpath.read_text())
             if action=="observe":
-                if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"))
+                if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),last_live_io=side.get("last_live_io"))
                 return self._observe(backend,project,record,w,job,info,side,sidepath,peer)
             if action=="cancel":
                 hex_id(req["expected_invocation_id"],32)
@@ -405,7 +416,10 @@ class SharedExecution:
                   "TasksMax":limits["thread-count-maximum"]}
         for key,value in expected.items():
             need(self.systemd._get_property(obj,service,key)==value,"shared property differs: "+key)
-        side["io"]=io_sample(self.systemd,unit,raw.get("control_group"))
+        sample=io_sample(self.systemd,unit,raw.get("control_group"))
+        if raw.get("active_state") not in ("inactive","failed"):
+            side["last_live_io"]=sample
+        side["io"]=sample
         if raw.get("active_state") in ("inactive","failed") and raw.get("cgroup_empty") is True:
             code,status,ended=(raw.get(k) for k in ("ExecMainCode","ExecMainStatus","ExecMainExitTimestampMonotonic"))
             journal=raw.get("journal_barrier",{}).get("status")
@@ -419,5 +433,6 @@ class SharedExecution:
             side["terminal"]=terminal
         replace_json(sidepath,side)
         raw["shared_io"]=side["io"]
+        raw["last_live_io"]=side.get("last_live_io")
         if "terminal" in side:raw["shared_terminal"]=side["terminal"]
         return raw
