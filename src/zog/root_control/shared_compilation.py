@@ -358,8 +358,9 @@ class SharedStore:
     competing registrations; quiet must check *all* jobs under this root and
     actual service/slice/cgroup absence, with authoritative success for integrate.
     """
-    def __init__(self, directory, *, authorize, workspace_admit, quiet):
+    def __init__(self, directory, *, authorize, workspace_admit, quiet, backing_for=None):
         self.directory = Path(directory)
+        self.backing_for = backing_for
         self.authorize, self.workspace_admit, self.quiet = authorize, workspace_admit, quiet
         need(all(callable(x) for x in (authorize, workspace_admit, quiet)),
              "trusted shared adapter required")
@@ -426,6 +427,8 @@ class SharedStore:
         with directory(project, peer) as fd:
             backing = mount_id(fd)
             project_identity = inode(os.fstat(fd))
+        if self.backing_for is not None:
+            backing = self.backing_for(project,peer)
         with self._locked(project, rid) as path:
             record_path = path/"record.json"
             if not record_path.exists():
@@ -500,7 +503,8 @@ class SharedStore:
         out=dict(root_id=root_id,state="unresolved",footprint_absent=False)
         with self._locked(project,root_id,readonly=True) as path:
             if not path.exists():
-                out.update(state="absent",footprint_absent=True)
+                # Storage-only absence is not a daemon-wide job/prune proof.
+                out.update(state="absent",footprint_absent=False)
                 return out
             p=path/"record.json"
             if not p.exists():return out

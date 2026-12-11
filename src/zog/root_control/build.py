@@ -482,6 +482,10 @@ class BuildBackend:
         synchronize_directory(path)
         return node
 
+    def additional_start_properties(self):
+        """Shared execution may add accounting, never weaken isolation."""
+        return {}
+
     def start(self, *, project_root, job_id, request, _peer):
         uid, gid = authenticated_build_peer(_peer)
         info = self.prepare(project_root=project_root, job_id=job_id,
@@ -536,6 +540,10 @@ class BuildBackend:
             'TimeoutStopUSec': ('t', int(r['termination_grace_seconds']*1000000)),
             'SendSIGKILL': ('b', True), 'TasksMax': ('t', r['resource_limits']['thread-count-maximum']),
             'MemoryMax': ('t', r['resource_limits']['memory-maximum-bytes'])}
+        extra=self.additional_start_properties()
+        if set(extra)-{'IOAccounting'} or any(v!=('b',True) for v in extra.values()):
+            raise SystemdBackendError('unsupported extra build property')
+        values.update(extra)
         if 'cpu-weight' in r['resource_limits']:
             values['CPUWeight'] = ('t', r['resource_limits']['cpu-weight'])
         if 'stack-maximum-bytes' in r['resource_limits']:

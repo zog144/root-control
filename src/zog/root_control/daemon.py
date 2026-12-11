@@ -33,7 +33,7 @@ _BUILD_RPC_FIELDS = {
 
 class RootControlDaemon:
     def __init__(self, socket_path, *, systemd_backend=None, journal_barrier=None,
-                 socket_group_gid=None):
+                 socket_group_gid=None, shared_execution=None):
         self.socket_path = Path(socket_path)
         if (socket_group_gid is not None and
                 (type(socket_group_gid) is not int or socket_group_gid < 1 or socket_group_gid >= 2**31)):
@@ -41,6 +41,8 @@ class RootControlDaemon:
         self.socket_group_gid = socket_group_gid
         self.systemd = systemd_backend or BusctlSystemdBackend()
         self.build = BuildBackend(self.systemd, journal_barrier=journal_barrier)
+        # Internal disposable injection only. No default native enablement.
+        self.shared = shared_execution
 
     def _protect_socket(self):
         # Socket administration is privileged: group grants full controller
@@ -143,6 +145,14 @@ class RootControlDaemon:
             slot.release()
 
     def handle(self, request, *, peer=None):
+        if self.shared is not None:
+            with self.shared.guard(request):
+                if self.shared.is_shared(request.get("operation")):
+                    return {"ok":True,"result":self.shared.dispatch(request,peer=peer)}
+                return self._handle(request,peer=peer)
+        return self._handle(request,peer=peer)
+
+    def _handle(self, request, *, peer=None):
         operation = request.get("operation")
         if operation in _BUILD_RPC_FIELDS:
             # Only SO_PEERCRED, captured on the connection before queuing,
