@@ -375,32 +375,45 @@ class SharedStore:
 
     @contextmanager
     def _locked(self, project, rid, *, readonly=False):
-        need(os.geteuid() == 0 and os.getegid() == 0, "privileged shared store required")
+        need(os.geteuid()==0 and os.getegid()==0,"privileged shared store required")
         self._private(self.directory)
-        area = self.directory / hashlib.sha256(str(project).encode()).hexdigest()
-        if readonly and not area.exists() and not area.is_symlink():
-            yield None
-            return
-        if not readonly:area.mkdir(mode=0o700,exist_ok=True)
-        self._private(area)
-        if not readonly:synchronize_directory(self.directory)
-        if readonly and not (area/"lock").exists() and not (area/"lock").is_symlink():
-            yield None
-            return
-        lock = os.open(area/"lock", (os.O_RDONLY if readonly else os.O_RDWR|os.O_CREAT)|os.O_NOFOLLOW|os.O_CLOEXEC, 0o600)
+        # The existing store directory is itself the global creation/absence
+        # lock. Read-only inspection never creates a lock or Project area.
+        guard=os.open(self.directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)
         try:
-            st = os.fstat(lock)
-            need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and st.st_nlink == 1
-                 and stat.S_IMODE(st.st_mode) == 0o600, "foreign shared lock")
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            need(inode(os.fstat(lock)) == inode((area/"lock").lstat()), "shared lock replaced")
+            fcntl.flock(guard,fcntl.LOCK_EX)
+            need(inode(os.fstat(guard))==inode(self.directory.lstat()),"shared store replaced")
+            area=self.directory/hashlib.sha256(str(project).encode()).hexdigest()
+            if readonly and not area.exists() and not area.is_symlink():
+                yield area/rid
+                return
+            if not readonly:
+                area.mkdir(mode=0o700,exist_ok=True)
+                synchronize_directory(self.directory)
+            self._private(area)
             no_mounts(area)
-            path = area/rid
-            if path.exists() or path.is_symlink():
-                self._private(path)
+            path=area/rid
+            if path.exists() or path.is_symlink():self._private(path)
             yield path
-        finally:
-            os.close(lock)
+        finally:os.close(guard)
+
+    @staticmethod
+    def _read_record(path, *, barrier=False):
+        p=path/"record.json"
+        fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        try:
+            before=os.fstat(fd)
+            need(stat.S_ISREG(before.st_mode) and before.st_uid==0 and before.st_gid==0
+                 and before.st_nlink==1 and stat.S_IMODE(before.st_mode)==0o600,
+                 "foreign protected shared record")
+            with os.fdopen(os.dup(fd),"rb") as stream:record=json.load(stream,object_pairs_hook=unique)
+            need(signature(before)==signature(os.fstat(fd))==signature(p.lstat())
+                 and record.get("schema")==1,"shared record changed")
+            if barrier:
+                os.fsync(fd)
+                synchronize_directory(path)
+            return record
+        finally:os.close(fd)
 
     def call(self, project_root, request, request_id, *, _peer):
         peer = authenticated_build_peer(_peer)
@@ -419,14 +432,10 @@ class SharedStore:
                 need(request.get("operation") == "open" and not path.exists(),
                      "absent or incomplete shared root")
                 return self._open(project, path, request, request_id, peer, backing, project_identity)
-            record = json.loads(record_path.read_text())
+            record = self._read_record(path,barrier=True)
             need(record["peer"] == list(peer) and record["project_identity"] == project_identity
-                 and record["binding"]["root_id"] == rid, "shared root owner differs")
+                 and record["project_root"]==str(project) and record["binding"]["root_id"] == rid, "shared root owner differs")
             need(self.authorize(project, record["binding"], peer) is True, "shared selection not authorized")
-            # Re-establish visible record barrier before acting on it.
-            with record_path.open("rb") as stream:
-                os.fsync(stream.fileno())
-            synchronize_directory(path)
             if request_id in record["receipts"]:
                 return record["receipts"][request_id]
             op = request.get("operation")
@@ -450,7 +459,7 @@ class SharedStore:
             raise SystemdBackendError("unsupported shared operation")
 
     def status(self,project_root,request,request_id,*,_peer):
-        """Read-only exact operation status. No creation, replay or barriers."""
+        """Read-only exact operation status; small record barrier, no replay."""
         peer=authenticated_build_peer(_peer)
         hex_id(request_id)
         need(type(request) is dict and digest(request)==request_id,"shared request identity differs")
@@ -461,14 +470,12 @@ class SharedStore:
         result=dict(request_id=request_id,root_id=rid,state="unresolved",
                     binding=dict(project_root=str(project),uid=peer[0],gid=peer[1]))
         with self._locked(project,rid,readonly=True) as path:
-            # Missing area/lock does NOT independently prove absence.
-            if path is None:return result
             if not path.exists():
                 result["state"]="absent"
                 return result
             p=path/"record.json"
             if not p.exists():return result
-            record=json.loads(p.read_text())
+            record=self._read_record(path,barrier=True)
             need(record["peer"]==list(peer) and record["project_identity"]==project_identity
                  and record["project_root"]==str(project) and record["binding"]["root_id"]==rid,
                  "shared root owner differs")
@@ -476,9 +483,12 @@ class SharedStore:
             if request_id in record["receipts"]:
                 # Receipt is historical, not current root execution admission.
                 return record["receipts"][request_id]
-            if (record["pending"] and record["pending"]["id"]==request_id
-                or record["state"]=="opening" and digest(record["binding"])==request_id):
-                result["state"]="pending"
+            if record["pending"] and record["pending"]["id"]==request_id:
+                result["state"]="pending"  # exact lifecycle retry supported
+            elif (record["state"] in ("ready","released") and record["pending"] is None
+                  and not list(path.glob("record.json.*.pending"))):
+                result["state"]="absent"
+            # Interrupted initial import stays unresolved; never recopy.
             return result
 
     def root_status(self,project_root,root_id,*,_peer):
@@ -489,13 +499,12 @@ class SharedStore:
         with directory(project,peer) as fd:project_identity=inode(os.fstat(fd))
         out=dict(root_id=root_id,state="unresolved",footprint_absent=False)
         with self._locked(project,root_id,readonly=True) as path:
-            if path is None:return out
             if not path.exists():
                 out.update(state="absent",footprint_absent=True)
                 return out
             p=path/"record.json"
             if not p.exists():return out
-            record=json.loads(p.read_text())
+            record=self._read_record(path,barrier=True)
             need(record["peer"]==list(peer) and record["project_identity"]==project_identity
                  and record["project_root"]==str(project) and record["binding"]["root_id"]==root_id,
                  "shared root owner differs")
@@ -545,9 +554,13 @@ class SharedStore:
         need(self.authorize(project, request, peer) is True, "shared selection not authorized")
         manifest = read_json(source.parent/"manifest.json",peer,backing)
         need(manifest["schema"] == 2 and manifest["generation"] == generation
+             and manifest["kind"]==manifest["inputs"]["kind"]
              and digest(manifest["inputs"]) == generation
              and digest(manifest) == request["compiler_manifest_identity"],
              "compiler manifest identity differs")
+        if manifest["kind"]=="toolchain":
+            need(manifest.get("stage")==manifest["inputs"].get("stage") and manifest.get("stage") in (1,2)
+                 and manifest.get("self_hosted") is (manifest["stage"]==2),"compiler stage differs")
         recorded = manifest["inputs"].get("integrity_policy","full")
         full = request["integrity_policy"] == "full"
         need(recorded in POLICIES and (not full or recorded == "full"),
@@ -642,15 +655,15 @@ class SharedStore:
         if pending is None:
             record["pending"]=dict(id=key,phase="staging",started_at=time.time())
             self._save(path,record)
+        output=Path(req["output"])
+        with directory(output,peer) as fd:
+            need(inode(os.fstat(fd))==w["identities"]["output"] and mount_id(fd)==backing,
+                 "released output identity changed")
+        result=read_json(output.parent/"result.json",peer,backing)
+        need(result["inputs"]==w["inputs"] and result["outputs"]==req["output_inventory"]
+             and result["identity"]==req["result_identity"]==digest(dict(inputs=w["inputs"],outputs=result["outputs"])),
+             "package result identity differs")
         if record["pending"]["phase"]=="staging":
-            output=Path(req["output"])
-            with directory(output,peer) as fd:
-                need(inode(os.fstat(fd))==w["identities"]["output"] and mount_id(fd)==backing,
-                     "released output identity changed")
-            result=read_json(output.parent/"result.json",peer,backing)
-            need(result["inputs"]==w["inputs"] and result["outputs"]==req["output_inventory"]
-                 and result["identity"]==req["result_identity"]==digest(dict(inputs=w["inputs"],outputs=result["outputs"])),
-                 "package result identity differs")
             self._stage(path,record,req,peer,backing)
         pending=record["pending"]
         need(pending["phase"]=="applying","unknown shared delta phase")
