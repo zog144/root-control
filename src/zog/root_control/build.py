@@ -482,6 +482,13 @@ class BuildBackend:
         synchronize_directory(path)
         return node
 
+    def start_job_slice(self,project_root,slice_name):
+        self.systemd.start_slice(project_root=project_root,slice_name=slice_name,description='Zog build job')
+
+    def additional_start_properties(self):
+        """Shared execution may add accounting, never weaken isolation."""
+        return {}
+
     def start(self, *, project_root, job_id, request, _peer):
         uid, gid = authenticated_build_peer(_peer)
         info = self.prepare(project_root=project_root, job_id=job_id,
@@ -518,7 +525,7 @@ class BuildBackend:
             raise SystemdBackendError('prepared journal barrier requires enabled broker')
         info['start_attempted'] = True
         replace_json(job_path, info)
-        self.systemd.start_slice(project_root=project_root, slice_name=info['slice_name'], description='Zog build job')
+        self.start_job_slice(project_root,info['slice_name'])
         r = info['request']; bind = registration['intent']
         # Fixed security policy; callers cannot weaken these properties.
         values = {
@@ -536,6 +543,10 @@ class BuildBackend:
             'TimeoutStopUSec': ('t', int(r['termination_grace_seconds']*1000000)),
             'SendSIGKILL': ('b', True), 'TasksMax': ('t', r['resource_limits']['thread-count-maximum']),
             'MemoryMax': ('t', r['resource_limits']['memory-maximum-bytes'])}
+        extra=self.additional_start_properties()
+        if set(extra)-{'IOAccounting'} or any(v!=('b',True) for v in extra.values()):
+            raise SystemdBackendError('unsupported extra build property')
+        values.update(extra)
         if 'cpu-weight' in r['resource_limits']:
             values['CPUWeight'] = ('t', r['resource_limits']['cpu-weight'])
         if 'stack-maximum-bytes' in r['resource_limits']:

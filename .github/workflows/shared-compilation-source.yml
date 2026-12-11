@@ -1,0 +1,69 @@
+name: Protected shared compilation source candidate
+on:
+  pull_request:
+    paths:
+      - 'src/zog/root_control/shared_compilation.py'
+      - 'tests/test_shared_compilation.py'
+      - 'tests/test_shared_execution_pid1.py'
+      - 'src/zog/root_control/shared_execution.py'
+      - 'src/zog/root_control/build.py'
+      - 'src/zog/root_control/daemon.py'
+      - 'src/zog/root_control/systemd.py'
+      - '.github/workflows/shared-compilation-source.yml'
+  push:
+    branches: [regular/shared-development-root-20261211]
+    paths:
+      - 'src/zog/root_control/shared_compilation.py'
+      - 'tests/test_shared_compilation.py'
+      - 'tests/test_shared_execution_pid1.py'
+      - 'src/zog/root_control/shared_execution.py'
+      - 'src/zog/root_control/build.py'
+      - 'src/zog/root_control/daemon.py'
+      - 'src/zog/root_control/systemd.py'
+      - '.github/workflows/shared-compilation-source.yml'
+permissions:
+  contents: read
+jobs:
+  shared:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/box-control
+          ref: c189a60ea0697feb1059b8b580b74de5503990a8
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/zog
+          ref: d47d86b363824c718d9c165124cb55bbed12e0f9
+          path: companions/zog
+          persist-credentials: false
+      - name: Build pinned aggregate support namespace
+        run: |
+          test "$(git -C companions/zog rev-parse HEAD)" = d47d86b363824c718d9c165124cb55bbed12e0f9
+          mkdir -p .ci-deps/zog
+          for item in "$GITHUB_WORKSPACE"/companions/zog/src/zog/*; do
+            case "$(basename "$item")" in __init__.py|__pycache__|root_control|box_control) continue;; esac
+            ln -s "$item" ".ci-deps/zog/$(basename "$item")"
+          done
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
+      - name: Actual protected filesystem lifecycle and process-exit tests
+        run: |
+          test "$(git -C companions/box-control rev-parse HEAD)" = c189a60ea0697feb1059b8b580b74de5503990a8
+          sudo env PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q -rs tests/test_shared_compilation.py
+      - name: Actual same-device mount substitution
+        run: |
+          sudo unshare --mount --propagation private env ZOG_SHARED_MOUNTS=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q tests/test_shared_compilation.py -k 'same_device or explicit_state_mount'
+      - name: Actual shared Unix socket and systemd finite jobs
+        run: |
+          test "$(ps -p 1 -o comm=)" = systemd
+          sudo env ZOG_SHARED_PID1=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q -s tests/test_shared_execution_pid1.py
