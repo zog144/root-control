@@ -1,0 +1,41 @@
+name: Protected shared compilation source candidate
+on:
+  pull_request:
+    paths:
+      - 'src/zog/root_control/shared_compilation.py'
+      - 'tests/test_shared_compilation.py'
+      - '.github/workflows/shared-compilation-source.yml'
+  push:
+    branches: [regular/shared-development-root-20261211]
+    paths:
+      - 'src/zog/root_control/shared_compilation.py'
+      - 'tests/test_shared_compilation.py'
+      - '.github/workflows/shared-compilation-source.yml'
+permissions:
+  contents: read
+jobs:
+  shared:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/box-control
+          ref: b5903779e72ea852a125a268dcd35189339dc4ae
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
+      - name: Actual protected filesystem lifecycle and process-exit tests
+        run: |
+          test "$(git -C companions/box-control rev-parse HEAD)" = b5903779e72ea852a125a268dcd35189339dc4ae
+          sudo env PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src" "$(command -v python)" -B -m pytest -q -rs tests/test_shared_compilation.py
+      - name: Actual same-device mount substitution
+        run: |
+          sudo unshare --mount --propagation private env ZOG_SHARED_MOUNTS=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src" "$(command -v python)" -B -m pytest -q tests/test_shared_compilation.py -k same_device
