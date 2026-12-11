@@ -159,11 +159,27 @@ def unique(items):
     return out
 
 
+@contextmanager
+def regular(parent, item, expected_mount):
+    # Classify an O_PATH descriptor before opening for content; never open
+    # a substituted device/FIFO at the caller's path as root.
+    anchor=os.open(item,os.O_PATH|os.O_NOFOLLOW|os.O_CLOEXEC,dir_fd=parent)
+    try:
+        before=os.fstat(anchor)
+        need(stat.S_ISREG(before.st_mode) and mount_id(anchor)==expected_mount,
+             "foreign regular input")
+        fd=os.open(f"/proc/self/fd/{anchor}",os.O_RDONLY|os.O_CLOEXEC)
+        try:
+            need(signature(os.fstat(fd))==signature(before) and mount_id(fd)==expected_mount,
+                 "regular input descriptor differs")
+            yield fd
+        finally:os.close(fd)
+    finally:os.close(anchor)
+
+
 def read_json(path, peer, expected_mount):
     with directory(path.parent, peer) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                     dir_fd=parent)
-        try:
+        with regular(parent,path.name,expected_mount) as fd:
             before = os.fstat(fd)
             need(stat.S_ISREG(before.st_mode) and mount_id(fd) == expected_mount
                  and 0 < before.st_size <= 128*1024*1024, "foreign shared metadata")
@@ -174,8 +190,6 @@ def read_json(path, peer, expected_mount):
                  == signature(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
                  "shared metadata changed")
             return json.loads(raw,object_pairs_hook=unique)
-        finally:
-            os.close(fd)
 
 
 def immutable_mode(row):
@@ -226,9 +240,12 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
                 finally:
                     os.close(child)
             else:
-                child = os.open(item, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC |
-                                (os.O_DIRECTORY if kind == "directory" else 0), dir_fd=fd)
-                try:
+                @contextmanager
+                def open_directory():
+                    d=os.open(item,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY|os.O_CLOEXEC,dir_fd=fd)
+                    try:yield d
+                    finally:os.close(d)
+                with (open_directory() if kind=="directory" else regular(fd,item,expected_mount)) as child:
                     need(mount_id(child) == expected_mount and signature(os.fstat(child)) == signature(st),
                          "shared input mount or inode substituted")
                     access(st, peer, 5 if kind == "directory" else 4)
@@ -257,8 +274,6 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
                         if h is not None:
                             need(h.hexdigest() == row["sha256"], "shared content hash differs: "+rel)
                     need(signature(os.fstat(child)) == signature(st), "shared input changed during copy")
-                finally:
-                    os.close(child)
             need(signature(os.stat(item, dir_fd=fd, follow_symlinks=False)) == signature(st),
                  "shared input name changed")
         need(sorted(os.listdir(fd)) == entries and signature(os.fstat(fd)) == before,
@@ -596,6 +611,7 @@ class SharedStore:
             synchronize_directory(path)
         stage.mkdir(mode=0o700)
         counts=snapshot(Path(req["output"]),stage/"output",req["output_inventory"],peer,backing,full=full)
+        counts.update(info_bytes_read=0,info_bytes_written=0)
         operations=[]
         def remove(rel):
             operations.append(dict(path=rel,old=tokens.pop(rel),new=None,slot=None))
@@ -644,7 +660,10 @@ class SharedStore:
                     target=guarded_path(root,rel)
                     need(token(target)==tokens[rel],"old Info index changed")
                     previous=[target.read_text()]
+                    counts["info_bytes_read"]+=target.stat().st_size
+                counts["info_bytes_read"]+=source.stat().st_size
                 combined=compose_info(*previous,source.read_text()).encode()
+                counts["info_bytes_written"]+=len(combined)
                 with dest.open("xb") as stream:
                     stream.write(combined);stream.flush()
                     os.fchmod(stream.fileno(),0o444);os.fsync(stream.fileno())
