@@ -46,8 +46,8 @@ int main(int argc, char **argv) {
     if(f<0)return 23;
     if(write(f,argv[1],strlen(argv[1]))!=(ssize_t)strlen(argv[1]))return 24;
     if(fsync(f)||close(f))return 25;
-    usleep(500000);
-    return 0;
+    for(int i=0;i<200;i++){if(access("/image-build/source/proceed",F_OK)==0)return 0;usleep(100000);}
+    return 26;
 }
 """
 
@@ -127,9 +127,17 @@ def test_actual_shared_pipeline(make,count):
                 rpc("shared_build_start",**common,request=command)
             release=dict(operation="workspace-release",root_id=f.rid,package=package,workspace_request=wkey)
             with pytest.raises(SystemdBackendError,match="cleanup unproven"):call(release)
+            live=rpc("shared_build_observe",**common)
+            assert live.get('child_identity',{}).get('euid')==0
+            assert live.get('child_identity',{}).get('egid')==0
+            write(p/'source/proceed','go')
             deadline=time.monotonic()+30
             while True:
-                observed=rpc("shared_build_observe",**common)
+                try:observed=rpc("shared_build_observe",**common)
+                except SystemdBackendError as exc:
+                    if str(exc)!='live build child PID/cgroup unavailable':raise
+                    assert time.monotonic()<deadline
+                    time.sleep(.1);continue
                 if observed.get("shared_terminal"):break
                 assert time.monotonic()<deadline,observed
                 time.sleep(.1)
