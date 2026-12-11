@@ -4,12 +4,20 @@ on:
     paths:
       - 'src/zog/root_control/shared_compilation.py'
       - 'tests/test_shared_compilation.py'
+      - 'tests/test_shared_execution_pid1.py'
+      - 'src/zog/root_control/shared_execution.py'
+      - 'src/zog/root_control/build.py'
+      - 'src/zog/root_control/daemon.py'
       - '.github/workflows/shared-compilation-source.yml'
   push:
     branches: [regular/shared-development-root-20261211]
     paths:
       - 'src/zog/root_control/shared_compilation.py'
       - 'tests/test_shared_compilation.py'
+      - 'tests/test_shared_execution_pid1.py'
+      - 'src/zog/root_control/shared_execution.py'
+      - 'src/zog/root_control/build.py'
+      - 'src/zog/root_control/daemon.py'
       - '.github/workflows/shared-compilation-source.yml'
 permissions:
   contents: read
@@ -53,3 +61,7 @@ jobs:
       - name: Actual same-device mount substitution
         run: |
           sudo unshare --mount --propagation private env ZOG_SHARED_MOUNTS=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q tests/test_shared_compilation.py -k same_device
+      - name: Actual shared Unix socket and systemd finite jobs
+        run: |
+          test "$(ps -p 1 -o comm=)" = systemd
+          sudo env ZOG_SHARED_PID1=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q -s tests/test_shared_execution_pid1.py
