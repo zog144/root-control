@@ -199,6 +199,13 @@ def immutable_mode(row):
     return (row["mode"] & 0o555) | 0o444
 
 
+def measured_sync(counts, action, argument):
+    started=time.monotonic()
+    action(argument)
+    counts["sync_elapsed_seconds"]+=time.monotonic()-started
+    counts["sync_calls"]+=1
+
+
 def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False):
     """One content read/write per copied regular file; verify full hashes inline.
 
@@ -210,7 +217,8 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
     started=time.monotonic()
     expected = inventory(rows, full)
     seen = set()
-    counts = dict(files=0, bytes_read=0, bytes_written=0, hash_bytes=0)
+    counts = dict(files=0, bytes_read=0, bytes_written=0, hash_bytes=0,
+                  sync_elapsed_seconds=0.0,sync_calls=0)
     target.mkdir(mode=0o700)
 
     def walk(fd, prefix=""):
@@ -257,7 +265,7 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
                         walk(child, rel+"/")
                         if not omit:
                             dest.chmod(immutable_mode(row))
-                            synchronize_directory(dest)
+                            measured_sync(counts,synchronize_directory,dest)
                     else:
                         need(not omit, "reserved file")
                         h = hashlib.sha256() if full else None
@@ -271,7 +279,7 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
                                     counts["hash_bytes"] += len(chunk)
                             out.flush()
                             os.fchmod(out.fileno(), immutable_mode(row))
-                            os.fsync(out.fileno())
+                            measured_sync(counts,os.fsync,out.fileno())
                         counts["files"] += 1
                         if h is not None:
                             need(h.hexdigest() == row["sha256"], "shared content hash differs: "+rel)
@@ -289,7 +297,7 @@ def snapshot(source, target, rows, peer, expected_mount, *, full, initial=False)
                  "shared source root changed")
     need(seen == set(expected), "missing shared input path")
     target.chmod(0o555)
-    synchronize_directory(target)
+    measured_sync(counts,synchronize_directory,target)
     counts["copy_elapsed_seconds"]=time.monotonic()-started
     return counts
 
@@ -673,13 +681,15 @@ class SharedStore:
         need(pending["phase"]=="applying","unknown shared delta phase")
         # All old/new names and stage identities are durable before first mutation.
         # Roll forward only this exact request. No output reread or new full copy.
-        self._apply(path,pending)
+        applied=self._apply(path,pending)
         record["rows"]=pending["rows"]
         record["tokens"]=pending["tokens"]
         record["packages"]=pending["packages"]
         record["integrations"].append(dict(request_id=key,package=req["package"],io=dict(pending["delta_io"],
             elapsed_seconds=max(0,time.time()-pending["started_at"]),
-            completed_path_barriers=2*len(pending["operations"]))))
+            completed_path_barriers=2*len(pending["operations"]),
+            apply_sync_elapsed_seconds=applied["sync_elapsed_seconds"],
+            apply_sync_calls=applied["sync_calls"])))
         record["prefix"].append(dict(package=req["package"],result=req["result_identity"],
             integration=digest(self._value(record,key,"integrated"))))
         record["workspace"]=None
@@ -703,7 +713,8 @@ class SharedStore:
             synchronize_directory(path)
         stage.mkdir(mode=0o700)
         counts=snapshot(Path(req["output"]),stage/"output",req["output_inventory"],peer,backing,full=full)
-        counts.update(info_bytes_read=0,info_bytes_written=0,removed_regular_bytes=0)
+        counts.update(info_bytes_read=0,info_bytes_written=0,removed_regular_bytes=0,
+                      replaced_info_bytes=0)
         operations=[]
         def remove(rel):
             previous=tokens.pop(rel)
@@ -746,7 +757,7 @@ class SharedStore:
             if row["kind"]=="directory":
                 dest.mkdir(mode=immutable_mode(row))
                 dest.chmod(immutable_mode(row))
-                synchronize_directory(dest)
+                measured_sync(counts,synchronize_directory,dest)
             elif rel==INFO:
                 need(row["kind"]=="file","Info directory not a regular file")
                 previous=[]
@@ -755,17 +766,18 @@ class SharedStore:
                     need(token(target)==tokens[rel],"old Info index changed")
                     previous=[target.read_text()]
                     counts["info_bytes_read"]+=target.stat().st_size
+                    counts["replaced_info_bytes"]+=target.stat().st_size
                 counts["info_bytes_read"]+=source.stat().st_size
                 combined=compose_info(*previous,source.read_text()).encode()
                 counts["info_bytes_written"]+=len(combined)
                 with dest.open("xb") as stream:
                     stream.write(combined);stream.flush()
-                    os.fchmod(stream.fileno(),0o444);os.fsync(stream.fileno())
+                    os.fchmod(stream.fileno(),0o444);measured_sync(counts,os.fsync,stream.fileno())
                 row=dict(path=rel,kind="file",mode=0o644)
                 if full:row["sha256"]=hashlib.sha256(combined).hexdigest()
             else:
                 os.rename(source,dest)
-                synchronize_directory(source.parent)
+                measured_sync(counts,synchronize_directory,source.parent)
             new=token(dest)
             operations.append(dict(path=rel,old=tokens.get(rel),new=new,slot=slot))
             rows[rel]=row;tokens[rel]=new
@@ -786,8 +798,8 @@ class SharedStore:
             need(simulated.get(rel)==op["old"],"inconsistent delta plan")
             if op["new"] is None:simulated.pop(rel)
             else:simulated[rel]=op["new"]
-        synchronize_directory(stage)
-        synchronize_directory(path)
+        measured_sync(counts,synchronize_directory,stage)
+        measured_sync(counts,synchronize_directory,path)
         packages[req["package"]]=dict(identity=req["result_identity"],outputs=req["output_inventory"])
         record["pending"].update(phase="applying",operations=operations,rows=rows,tokens=tokens,
                                  packages=packages,delta_io=counts,stage_token=token(stage))
@@ -803,15 +815,19 @@ class SharedStore:
         plan_id=digest(pending)
         if cursor.exists():
             progress=json.loads(cursor.read_text())
-            fields(progress,"plan next")
+            fields(progress,"plan next sync_elapsed_seconds sync_calls")
             need(progress["plan"]==plan_id and type(progress["next"]) is int
-                 and 0<=progress["next"]<=len(pending["operations"]),"foreign delta cursor")
+                 and 0<=progress["next"]<=len(pending["operations"])
+                 and type(progress["sync_calls"]) is int and progress["sync_calls"]==2*progress["next"]
+                 and type(progress["sync_elapsed_seconds"]) in (int,float)
+                 and 0<=progress["sync_elapsed_seconds"]<10**12,"foreign delta cursor")
             with cursor.open("rb") as stream:os.fsync(stream.fileno())
             synchronize_directory(stage)
             start=progress["next"]
         else:
             start=0
-            replace_json(cursor,dict(plan=plan_id,next=0))
+            progress=dict(plan=plan_id,next=0,sync_elapsed_seconds=0.0,sync_calls=0)
+            replace_json(cursor,progress)
         for i in range(start,len(pending["operations"])):
             op=pending["operations"][i]
             target=guarded_path(root,op["path"])
@@ -830,9 +846,11 @@ class SharedStore:
                 if new is not None:
                     need(token(stage/op["slot"]) is None,"ambiguous staged delta")
             need(token(target)==new,"delta readback differs")
-            synchronize_directory(target.parent)
-            synchronize_directory(stage)
-            replace_json(cursor,dict(plan=plan_id,next=i+1))
+            measured_sync(progress,synchronize_directory,target.parent)
+            measured_sync(progress,synchronize_directory,stage)
+            progress["next"]=i+1
+            replace_json(cursor,progress)
+        return progress
 
     def _release(self,path,record,req,key):
         reason=req.get("reason")

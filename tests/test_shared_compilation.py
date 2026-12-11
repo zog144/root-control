@@ -151,7 +151,11 @@ def test_single_import_two_deltas_and_release(make,policy,monkeypatch):
              HEADER+"* alpha: (alpha). New.\n",HEADER+"* beta: (beta). New.\n")
     assert len(f.record()["integrations"])==2
     assert f.record()["integrations"][0]["io"]["removed_regular_bytes"]==3
-    assert all(x["io"]["completed_path_barriers"]>0 for x in f.record()["integrations"])
+    assert all(x["io"]["completed_path_barriers"]>0 and
+               x["io"]["apply_sync_calls"]==x["io"]["completed_path_barriers"] and
+               x["io"]["sync_calls"]>0 and x["io"]["sync_elapsed_seconds"]>=0 and
+               x["io"]["apply_sync_elapsed_seconds"]>=0 for x in f.record()["integrations"])
+    assert f.record()["integrations"][0]["io"]["replaced_info_bytes"]>0
     assert rows(f.source,True)==f.original
     release=dict(operation="release",root_id=f.rid,reason="complete",prefix=f.record()["prefix"])
     r=f.call(release);assert f.call(release)==r and not f.root.exists()

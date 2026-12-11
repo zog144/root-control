@@ -177,6 +177,10 @@ class SharedExecution:
 
     @contextmanager
     def guard(self,request):
+        if request.get("operation") in READS:
+            # Preserve independent ordinary inspection/log lanes during import.
+            yield
+            return
         # Separate lock from SharedStore's directory lock; protects admission
         # across configured daemon processes. External root actors/old daemon
         # must be excluded by the deployment owner before approval.
