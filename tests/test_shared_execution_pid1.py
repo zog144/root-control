@@ -15,7 +15,13 @@ from zog.root_control.build import BuildBackend
 from zog.root_control.daemon import RootControlDaemon
 from zog.root_control.protocol import encode,decode
 from zog.root_control.systemd import BusctlSystemdBackend,SystemdBackendError
-from test_shared_compilation import make,rows,save,write
+# pytest uses importlib mode; import the exact sibling fixture without
+# modifying the production module search path.
+import importlib.util
+spec=importlib.util.spec_from_file_location("shared_storage_fixture",Path(__file__).with_name("test_shared_compilation.py"))
+fixture=importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fixture)
+make,rows,save,write=fixture.make,fixture.rows,fixture.save,fixture.write
 
 pytestmark=pytest.mark.skipif(os.environ.get("ZOG_SHARED_PID1")!="1" or os.geteuid()!=0,
                              reason="explicit disposable actual PID1 lane")
