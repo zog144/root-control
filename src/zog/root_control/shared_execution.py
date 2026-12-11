@@ -256,6 +256,27 @@ class SharedExecution:
                  "successful terminal job evidence absent")
         return True
 
+    def resolve_payload(self,project,request,peer):
+        """Bounded metadata-only large-request transport. No arbitrary paths."""
+        ref=request["request_ref"]
+        fields(ref,"root_id bytes sha256")
+        hex_id(ref["root_id"],32);hex_id(ref["sha256"]);hex_id(request["request_id"])
+        need(ref["sha256"]==request["request_id"] and type(ref["bytes"]) is int
+             and 0<ref["bytes"]<=128*1024*1024,"invalid shared request reference")
+        grant=self.grant(project,peer)
+        binding=grant["selection"]
+        need(binding["root_id"]==ref["root_id"],"foreign referenced root")
+        attempt=binding["attempt_id"]
+        # The selection binds the attempt. Do not accept a reference path.
+        import re
+        need(re.fullmatch(r"image-[0-9a-f]{32}",attempt),"foreign referenced attempt")
+        path=project/"state/image-build/attempts"/attempt/"shared-compilation/requests"/(ref["sha256"]+".json")
+        payload=read_json(path,peer,grant["state_backing"]["mount_id"],canonical_length=ref["bytes"])
+        need(type(payload) is dict and payload.get("operation")=="integrate"
+             and payload.get("root_id")==ref["root_id"] and digest(payload)==ref["sha256"],
+             "referenced shared request differs")
+        return payload
+
     def dispatch(self,request,*,peer):
         peer=authenticated_build_peer(peer)
         op=request["operation"]
@@ -268,8 +289,13 @@ class SharedExecution:
             need(CAPABILITY_COMPLETE,"shared capability not yet accepted")
             return dict(contract=CONTRACT,features=["lifecycle","finite-jobs","authoritative-status"])
         if op in ("shared_compilation_call","shared_compilation_status"):
-            fields(request,common+" request request_id")
-            req=request["request"];key=request["request_id"]
+            if "request_ref" in request:
+                fields(request,common+" request_ref request_id")
+                req=self.resolve_payload(project,request,peer)
+            else:
+                fields(request,common+" request request_id")
+                req=request["request"]
+            key=request["request_id"]
             if op.endswith("_status"):
                 self.grant(project,peer)
                 return self.store.status(project,req,key,_peer=peer)

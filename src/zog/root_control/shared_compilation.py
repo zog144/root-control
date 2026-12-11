@@ -178,7 +178,7 @@ def regular(parent, item, expected_mount):
     finally:os.close(anchor)
 
 
-def read_json(path, peer, expected_mount):
+def read_json(path, peer, expected_mount, *, canonical_length=None):
     with directory(path.parent, peer) as parent:
         with regular(parent,path.name,expected_mount) as fd:
             before = os.fstat(fd)
@@ -190,7 +190,11 @@ def read_json(path, peer, expected_mount):
             need(len(raw) == before.st_size and signature(before) == signature(os.fstat(fd))
                  == signature(os.stat(path.name, dir_fd=parent, follow_symlinks=False)),
                  "shared metadata changed")
-            return json.loads(raw,object_pairs_hook=unique)
+            value=json.loads(raw,object_pairs_hook=unique)
+            if canonical_length is not None:
+                canonical=json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()
+                need(len(raw)==canonical_length and raw==canonical,'noncanonical referenced request bytes')
+            return value
 
 
 def immutable_mode(row):
