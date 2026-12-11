@@ -683,7 +683,7 @@ class SharedExecution:
     @staticmethod
     def _io_evidence(job,invocation,sample):
         if not invocation or sample.get("devices") is None:return None
-        text="".join(device+" "+" ".join(k+"="+str(v) for k,v in sorted(values.items()))+"\\n"
+        text="".join(device+" "+" ".join(k+"="+str(v) for k,v in sorted(values.items()))+"\n"
                      for device,values in sorted(sample["devices"].items()))
         need(len(text)<=65536,"cgroup I/O evidence exceeds bounded record")
         return dict(job_id=job,boot_id=boot_id(),invocation_id=invocation,io_stat=text)

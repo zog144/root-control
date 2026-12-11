@@ -279,3 +279,75 @@ def test_eight_package_storage_import_count_independent_of_package_count(make,mo
     assert record["io"]["hash_bytes"]==0
     assert all(r["io"]["hash_bytes"]==0 for r in record["integrations"])
     assert rows(f.source,True)==f.original
+
+
+def execution_grant(f):
+    from zog.root_control import shared_execution as e
+    from zog.root_control.build import BuildBackend
+    from zog.root_control.systemd import BusctlSystemdBackend
+    approvals=f.store.parent/"approvals";approvals.mkdir(mode=0o700,exist_ok=True)
+    grant=dict(schema="zog-shared-execution-selection-v1",project=str(f.project),peer=[0,0],
+               selection=f.open,project_backing=e.backing_identity(f.project,(0,0)),
+               state_backing=e.backing_identity(f.project/"state",(0,0)),
+               generation_inode=s.inode(f.source.stat()))
+    p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+"-"+f.rid+".json")
+    save(p,grant);p.chmod(0o600)
+    systemd=BusctlSystemdBackend()
+    return e.SharedExecution(systemd,f.store,approvals,BuildBackend(systemd,directory=f.store.parent/"ordinary"))
+
+
+def test_oversize_package_result_reference_exact_box_wire(make):
+    from zog.box_control.shared_protocol import wire_request
+    f=make();execution=execution_grant(f)
+    output=f.project/"state/image-build/attempts"/f.attempt/"packages/alpha/output"
+    # Exercise the metadata codec with >1 MiB of real canonical rows without
+    # constructing a second filesystem tree just for the transport test.
+    outputs=[dict(path="usr",kind="directory",mode=0o755),dict(path="usr/share",kind="directory",mode=0o755)]
+    outputs.extend(dict(path=f"usr/share/{i:06d}-"+"x"*80,kind="file",mode=0o644) for i in range(9000))
+    result=dict(inputs={"policy":"development"},outputs=outputs)
+    result["identity"]=s.digest(result)
+    save(output.parent/"result.json",result)
+    req=dict(operation="integrate",root_id=f.rid,package="alpha",index=0,prefix=[],
+             output=str(output),result_identity=result["identity"],output_inventory=outputs,
+             replacement={},workspace_release="a"*64)
+    key=s.digest(req)
+    compact=wire_request(f.project,req,key,"call")
+    assert "inventory_ref" in compact and "output_inventory" not in compact
+    assert compact["inventory_ref"]["rows_bytes"]>1024*1024
+    assert execution.resolve_payload(f.project,compact,key,(0,0))==req
+    for field,value in (("rows_bytes",64*1024*1024+1),("rows_count",1),("rows_sha256","0"*64)):
+        bad=dict(compact,inventory_ref=dict(compact["inventory_ref"],**{field:value}))
+        with pytest.raises(SystemdBackendError):execution.resolve_payload(f.project,bad,key,(0,0))
+    with pytest.raises(SystemdBackendError,match="foreign inventory output"):
+        execution.resolve_payload(f.project,dict(compact,output=str(output.parent)),key,(0,0))
+    with pytest.raises(SystemdBackendError,match="request identity"):
+        execution.resolve_payload(f.project,compact,"0"*64,(0,0))
+    original=output.parent/"result.json"
+    other=original.with_name("foreign.json");original.rename(other);original.symlink_to(other)
+    with pytest.raises((OSError,SystemdBackendError)):
+        execution.resolve_payload(f.project,compact,key,(0,0))
+    assert not f.path.exists()
+
+
+@pytest.mark.skipif(os.environ.get("ZOG_SHARED_MOUNTS")!="1",reason="private mount lane")
+def test_explicit_state_mount_selection_and_substitution(make):
+    f=make()
+    state=f.project/"state"
+    subprocess.run(["mount","--bind",str(state),str(state)],check=True)
+    try:
+        execution=execution_grant(f)
+        grant=execution.grant(f.project,(0,0),f.rid)
+        assert grant["project_backing"]["mount_id"]!=grant["state_backing"]["mount_id"]
+        assert grant["project_backing"]["major_minor"]==grant["state_backing"]["major_minor"]
+        execution.verify_generation(f.project,f.open,(0,0))
+        assert execution.store.call(f.project,f.open,s.digest(f.open),_peer=(0,0))["state"]=="ready"
+        assert f.record()["io"]["completed_full_imports"]==1
+        # Same source, same inode, another mount instance must fail.
+        subprocess.run(["mount","--bind",str(state),str(state)],check=True)
+        try:
+            with pytest.raises(SystemdBackendError,match="approved Project or STATE backing changed"):
+                execution.store.call(f.project,f.open,s.digest(f.open),_peer=(0,0))
+        finally:subprocess.run(["umount",str(state)],check=True)
+        release=dict(operation="release",root_id=f.rid,reason="abandoned")
+        assert execution.store.call(f.project,release,s.digest(release),_peer=(0,0))["state"]=="released"
+    finally:subprocess.run(["umount",str(state)],check=True)
