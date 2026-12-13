@@ -11,7 +11,6 @@ from pathlib import Path
 import stat
 
 from .build import BuildBackend
-from .daemon import RootControlDaemon
 from .shared_compilation import directory, fields, inode, mount_id, need, read_json, SharedStore
 from .shared_execution import SharedExecution
 from .systemd import BusctlSystemdBackend
@@ -43,14 +42,16 @@ def configured_daemon(socket_path,*,journal_barrier=None,socket_group_gid=None,
                       config=CONFIG,store=STORE,approvals=APPROVALS,
                       systemd_backend=None,ordinary_directory=None):
     """Internal path overrides exist for disposable tests only; main uses fixed paths."""
+    from .daemon import RootControlDaemon
     config,store,approvals=map(Path,(config,store,approvals))
     if not config.exists() and not config.is_symlink():
         # Refuse unsafe downgrade even if only retained history remains.
         # Keep the configured recovery mode for isolated use on such hosts.
         need(not any(p.exists() or p.is_symlink() for p in (store,approvals)),
              "shared state installed but startup configuration absent")
-        yield RootControlDaemon(socket_path,systemd_backend=systemd_backend,
-                                journal_barrier=journal_barrier,socket_group_gid=socket_group_gid)
+        kwargs=dict(journal_barrier=journal_barrier,socket_group_gid=socket_group_gid)
+        if systemd_backend is not None:kwargs['systemd_backend']=systemd_backend
+        yield RootControlDaemon(socket_path,**kwargs)
         return
     need(os.geteuid()==os.getegid()==0,"privileged shared daemon required")
     cfg=read_config(config)
