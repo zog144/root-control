@@ -33,7 +33,7 @@ _BUILD_RPC_FIELDS = {
 
 class RootControlDaemon:
     def __init__(self, socket_path, *, systemd_backend=None, journal_barrier=None,
-                 socket_group_gid=None):
+                 socket_group_gid=None, shared_execution=None):
         self.socket_path = Path(socket_path)
         if (socket_group_gid is not None and
                 (type(socket_group_gid) is not int or socket_group_gid < 1 or socket_group_gid >= 2**31)):
@@ -41,6 +41,14 @@ class RootControlDaemon:
         self.socket_group_gid = socket_group_gid
         self.systemd = systemd_backend or BusctlSystemdBackend()
         self.build = BuildBackend(self.systemd, journal_barrier=journal_barrier)
+        # Explicit protected configuration or disposable constructor injection.
+        self.shared = shared_execution
+        if self.shared is not None:
+            if (self.shared.systemd is not self.systemd or self.shared.ordinary.systemd is not self.systemd
+                    or self.shared.journal_barrier is not journal_barrier
+                    or self.shared.ordinary.journal_barrier is not journal_barrier):
+                raise ValueError("shared and ordinary daemon backends must share manager and barrier")
+            self.build = self.shared.ordinary
 
     def _protect_socket(self):
         # Socket administration is privileged: group grants full controller
@@ -143,6 +151,14 @@ class RootControlDaemon:
             slot.release()
 
     def handle(self, request, *, peer=None):
+        if self.shared is not None:
+            with self.shared.guard(request):
+                if self.shared.is_shared(request.get("operation")):
+                    return {"ok":True,"result":self.shared.dispatch(request,peer=peer)}
+                return self._handle(request,peer=peer)
+        return self._handle(request,peer=peer)
+
+    def _handle(self, request, *, peer=None):
         operation = request.get("operation")
         if operation in _BUILD_RPC_FIELDS:
             # Only SO_PEERCRED, captured on the connection before queuing,
@@ -305,8 +321,10 @@ def main():
     if gid_setting is not None and (not gid_setting.isascii() or not gid_setting.isdecimal()):
         raise ValueError("ROOT_CONTROL_SOCKET_GID must be a numeric GID")
     socket_group_gid = int(gid_setting) if gid_setting is not None else None
-    RootControlDaemon(socket_path, journal_barrier=barrier,
-                      socket_group_gid=socket_group_gid).serve()
+    from .shared_startup import configured_daemon
+    with configured_daemon(socket_path,journal_barrier=barrier,
+                           socket_group_gid=socket_group_gid) as daemon:
+        daemon.serve()
 
 
 if __name__ == "__main__":

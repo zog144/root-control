@@ -981,13 +981,15 @@ class BusctlSystemdBackend:
         except JobError as exc:
             raise SystemdBackendError(str(exc)) from exc
 
-    def start_slice(self, *, project_root, slice_name: str, description: str) -> None:
+    def start_slice(self, *, project_root, slice_name: str, description: str, io_accounting=False) -> None:
         self._validate_unit(project_root, slice_name)
         props = [
             self._property("Description", "s", description),
             self._property("TasksMax", "t", 2**64 - 1),
         ]
         props.append(self._property("AddRef", "b", "true"))
+        if io_accounting:
+            props.append(self._property("IOAccounting","b","true"))
         self._job("StartTransientUnit", "ssa(sv)a(sa(sv))", [slice_name, "fail", props, []])
 
     def sync_application_storage(self, *, project_root, application, storage_id):
