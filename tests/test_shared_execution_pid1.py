@@ -51,8 +51,8 @@ int main(int argc, char **argv) {
 }
 """
 
-@pytest.mark.parametrize("count,uid,cut,cancel,via_box",[(2,0,True,False,False),(8,0,False,False,False),(2,65534,False,False,False),(2,0,False,True,False),(2,0,False,False,True)])
-def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
+@pytest.mark.parametrize("count,uid,cut,cancel,via_box,recovery",[(2,0,True,False,False,None),(8,0,False,False,False,None),(2,65534,False,False,False,None),(2,0,False,True,False,None),(2,0,False,False,True,None),(2,0,False,False,True,"unprepared"),(2,0,False,False,True,"unpublished")])
+def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,recovery,monkeypatch):
     f=make()
     if uid:
         f.store.parent.chmod(0o755)
@@ -173,6 +173,18 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
         else:
             with pytest.raises(SystemdBackendError,match="capability not yet accepted"):
                 rpc("shared_compilation_capabilities")
+        if recovery=="unpublished":
+            absent=control.shared_root_status(f.rid)
+            assert absent["state"]=="absent" and not absent["cleanup_verified"]
+            receipt=control.shared_abandon_open(f.open,s.digest(f.open))
+            assert receipt["state"]=="released"
+            assert control.shared_abandon_open(f.open,s.digest(f.open))==receipt
+            proof=control.shared_reclamation_status(f.rid)
+            assert proof["cleanup_verified"] and proof["footprint_absent"] and proof["import_io"] is None
+            assert not f.root.exists() and f.record()["binding"]==f.open
+            assert rows(f.source,True)==f.original
+            print("ZOG_SHARED_BOX_ABANDON_UNPUBLISHED_PASS")
+            return
         opened=call(f.open);assert call(f.open)==opened
         assert f.record()["io"]["completed_full_imports"]==1
         original_inode=(f.root/"usr/bin/compiler").stat().st_ino
@@ -197,6 +209,21 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
                 startup_timeout_seconds=15,execution_timeout_seconds=20,
                 termination_grace_seconds=3,resource_limits={"thread-count-maximum":32,
                 "memory-maximum-bytes":128*1024*1024},read_only_root=True,network_access=False)
+            if recovery=="unprepared":
+                retired=control.cancel_shared_build_request(request_id=request_id,root_id=f.rid,
+                    workspace_request=wkey,**command)
+                assert retired["outcome"]=="cancelled" and retired["process_cleanup_complete"]
+                assert retired["preparation_absent"] is True
+                assert not (f.path/"jobs"/(jid+".json")).exists()
+                assert control.release_shared_build_job(jid)["resources_released"]
+                call(dict(operation="workspace-release",root_id=f.rid,package=package,workspace_request=wkey))
+                assert call(dict(operation="release",root_id=f.rid,reason="abandoned"))["state"]=="released"
+                proof=control.shared_reclamation_status(f.rid)
+                assert proof["cleanup_verified"] and proof["footprint_absent"]
+                assert control.refresh_shared_build_job(jid)["outcome"]=="cancelled"
+                assert not f.root.exists() and rows(f.source,True)==f.original
+                print("ZOG_SHARED_BOX_CANCEL_UNPREPARED_PASS")
+                return
             if via_box:
                 prepared=control.submit_shared_build_job(request_id=request_id,root_id=f.rid,workspace_request=wkey,**command)
                 assert prepared["request"]==command and prepared["state"]=="running"
