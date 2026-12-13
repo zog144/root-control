@@ -65,7 +65,7 @@ jobs:
       - name: Actual protected filesystem lifecycle and process-exit tests
         run: |
           test "$(git -C companions/box-control rev-parse HEAD)" = c189a60ea0697feb1059b8b580b74de5503990a8
-          sudo env PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q -rs tests/test_shared_compilation.py
+          sudo env PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q -rs tests/test_shared_compilation.py tests/test_shared_startup.py
       - name: Actual same-device mount substitution
         run: |
           sudo unshare --mount --propagation private env ZOG_SHARED_MOUNTS=1 PYTHONPATH="$GITHUB_WORKSPACE/src:$GITHUB_WORKSPACE/companions/box-control/box-control/src:$GITHUB_WORKSPACE/.ci-deps" "$(command -v python)" -B -m pytest -q tests/test_shared_compilation.py -k 'same_device or explicit_state_mount'
