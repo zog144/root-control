@@ -2,8 +2,8 @@
 
 The owner independently installs a protected per-pipeline selection. This is
 not a mechanism for callers to grant themselves a root service. The daemon
-constructor can inject this backend for disposable acceptance; main does not
-enable it and capabilities remain refused until the combined review.
+constructor and protected deployment configuration select this backend.
+Capabilities remain refused without explicit owner-selected activation.
 """
 import ctypes
 import fcntl
@@ -31,7 +31,7 @@ JOBS = {"shared_build_"+op for op in ("prepare","start","observe","cleanup","can
 READS = {"ping","systemd_version","systemd_observe","application_logs","build_job_logs",
          "application_processes","build_job_processes","application_runtime_mounts",
          "application_runtime_credentials","build_registration_status","issuer_observe",
-         "issuer_inspect_result","execution_identity_resolve"}
+         "issuer_inspect_result","execution_identity_resolve","workspace_verify"}
 
 def project_of(binding):
     return Path(binding["compiler_root"]).parents[4]
@@ -111,10 +111,12 @@ class SharedFiniteBackend(BuildBackend):
 
 
 class SharedExecution:
-    def __init__(self,systemd,store,approvals,ordinary,*,journal_barrier=None):
+    def __init__(self,systemd,store,approvals,ordinary,*,journal_barrier=None,mode=None):
         self.systemd,self.ordinary=systemd,ordinary
         self.approvals=Path(approvals)
         self.journal_barrier=journal_barrier
+        need(mode in (None,"recovery","enabled"),"invalid shared execution mode")
+        self.mode=mode
         self.store=SharedStore(store,authorize=self.authorize,workspace_admit=self.workspace_admit,
                                quiet=self.quiet,backing_for=self.backing_for,
                                selection_for=lambda p,peer,rid:self.grant(p,peer,rid)["selection"])
@@ -163,6 +165,16 @@ class SharedExecution:
     def _area(self,project):
         return self.store.directory/hashlib.sha256(str(project).encode()).hexdigest()
 
+    def _matching_grant(self,project,peer):
+        prefix=hashlib.sha256(str(project).encode()).hexdigest()+"-"
+        for p in self.approvals.glob(prefix+"*.json"):
+            rid=p.name[len(prefix):-5]
+            hex_id(rid,32)
+            try:self.grant(project,peer,rid)
+            except (OSError,SystemdBackendError,ValueError,KeyError):continue
+            return True
+        return False
+
     def _active(self):
         # All records, including incomplete root creation, interlock ordinary
         # mutations. This intentionally fences globally when the candidate
@@ -174,6 +186,8 @@ class SharedExecution:
                 if not (path/"record.json").exists():return True
                 if self.store._read_record(path)["state"]!="released":return True
                 if any(token(path/n) is not None for n in ("root","delta")):return True
+                anchor=self.approvals/"workspace-anchors"/area.name/path.name
+                if anchor.exists() or anchor.is_symlink():return True
         return False
 
     @contextmanager
@@ -495,7 +509,9 @@ class SharedExecution:
         need(project.is_absolute() and project.resolve()==project,"foreign shared Project")
         if op=="shared_compilation_capabilities":
             fields(request,common)
-            need(CAPABILITY_COMPLETE,"shared capability not yet accepted")
+            need(self.mode=="enabled" or self.mode is None and CAPABILITY_COMPLETE,
+                 "shared capability not yet accepted")
+            need(self._matching_grant(project,peer),"no selected shared Project/peer grant")
             return dict(contract=CONTRACT,features=["lifecycle","finite-jobs","authoritative-status",
                                                     "inventory-reference-v1","root-cleanup-proof-v1"])
         if op in ("shared_compilation_call","shared_compilation_status"):
@@ -510,6 +526,9 @@ class SharedExecution:
                 self.grant(project,peer,req["root_id"])
                 own=self._area(project)/req["root_id"]
                 if not (own/"record.json").exists():self._ordinary_quiet(project)
+            if self.mode=="recovery":
+                need(req.get("operation") in ("release","workspace-release"),
+                     "shared recovery mode refuses new execution/integration")
             if req.get("operation")=="open":
                 self.authorize(project,req,peer)
                 own=self._area(project)/req["root_id"]
@@ -527,6 +546,8 @@ class SharedExecution:
             return self.root_status(project,request["root_id"],peer)
         need(op in JOBS,"unsupported shared finite operation")
         action=op.removeprefix("shared_build_")
+        if self.mode=="recovery":
+            need(action in ("observe","cancel","cleanup"),"shared recovery mode refuses new jobs")
         fields(request,common+" root_id workspace_id workspace_request job_id request_id"+
                (" request" if action in ("prepare","start") else
                 " expected_invocation_id" if action=="cancel" else ""))

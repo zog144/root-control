@@ -41,7 +41,7 @@ class RootControlDaemon:
         self.socket_group_gid = socket_group_gid
         self.systemd = systemd_backend or BusctlSystemdBackend()
         self.build = BuildBackend(self.systemd, journal_barrier=journal_barrier)
-        # Internal disposable injection only. No default native enablement.
+        # Explicit protected configuration or disposable constructor injection.
         self.shared = shared_execution
         if self.shared is not None:
             if (self.shared.systemd is not self.systemd or self.shared.ordinary.systemd is not self.systemd
@@ -321,8 +321,10 @@ def main():
     if gid_setting is not None and (not gid_setting.isascii() or not gid_setting.isdecimal()):
         raise ValueError("ROOT_CONTROL_SOCKET_GID must be a numeric GID")
     socket_group_gid = int(gid_setting) if gid_setting is not None else None
-    RootControlDaemon(socket_path, journal_barrier=barrier,
-                      socket_group_gid=socket_group_gid).serve()
+    from .shared_startup import configured_daemon
+    with configured_daemon(socket_path,journal_barrier=barrier,
+                           socket_group_gid=socket_group_gid) as daemon:
+        daemon.serve()
 
 
 if __name__ == "__main__":
