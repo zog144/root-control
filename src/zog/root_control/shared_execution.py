@@ -239,7 +239,14 @@ class SharedExecution:
         decoded=json.loads(output)
         need(decoded.get("type")=="a(ssssssouso)" and decoded.get("data")==[[]],
              "Project systemd units retained")
+        self._project_cgroups_quiet(project)
         return True
+
+    @staticmethod
+    def _project_cgroups_quiet(project):
+        for current,dirs,_files in os.walk("/sys/fs/cgroup",followlinks=False):
+            need(not any(n.startswith("zog-"+project.name+"-") and
+                         n.endswith((".service",".slice")) for n in dirs),"Project cgroup retained")
 
     def _absent(self,project,info):
         for unit in (info["unit_name"],info["slice_name"]):
@@ -593,20 +600,19 @@ class SharedExecution:
                     workspace_request=side["workspace_request"],invocation_id=side.get("invocation_id"),
                     process_cleanup_complete=cleaned,resources_released=cleaned,
                     terminal=side.get("terminal"),final_slice_io=side.get("final_slice_io")))
-        if out["state"] in ("released","absent") and out["pending"] is None:
+        # Mere current absence leaves the original approved open replayable.
+        # Reclamation requires a durable released tombstone even for an open
+        # that never reached the server. No fabricated receipt or local-only
+        # absence proof can close privileged admission.
+        if out["state"]=="released" and out["pending"] is None:
             try:
                 self._ordinary_quiet(project)
                 self._anchors_absent(path)
                 no_mounts(path)
                 # Whole Project PID1/cgroup inventory and original protected
                 # store must agree. Missing manifest alone is not absence.
-                for current,dirs,_files in os.walk("/sys/fs/cgroup",followlinks=False):
-                    need(not any(n.startswith("zog-"+project.name+"-") and
-                         n.endswith((".service",".slice")) for n in dirs),"Project cgroup retained")
-                if out["state"]=="released":
-                    need(result["footprint_absent"] is True and all(
-                         j["process_cleanup_complete"] for j in out["jobs"]),"released cleanup differs")
-                else:need(not path.exists() and not path.is_symlink(),"absent root footprint retained")
+                need(result["footprint_absent"] is True and all(
+                     j["process_cleanup_complete"] for j in out["jobs"]),"released cleanup differs")
                 out["footprint_absent"]=out["cleanup_verified"]=True
             except (OSError,SystemdBackendError,ValueError,KeyError):
                 pass

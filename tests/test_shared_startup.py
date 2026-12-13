@@ -117,3 +117,29 @@ def test_unstarted_cancellation_actual_privileged_recovery(make,phase,monkeypatc
 
 def rows_unchanged(f):
     return fixture.rows(f.source,True)==f.original
+
+
+def test_reclaim_requires_released_tombstone_and_preserves_history(make):
+    import shutil
+    f=make();execution=fixture.execution_grant(f)
+    def rpc(op,**kw):
+        req=dict(operation=op,project_root=str(f.project),shared_contract=s.CONTRACT,**kw)
+        with execution.guard(req):return execution.dispatch(req,peer=(0,0))
+    before=rpc("shared_compilation_root_status",root_id=f.rid)
+    assert before["state"]=="absent" and not before["cleanup_verified"] and not before["footprint_absent"]
+    release=dict(operation="release",root_id=f.rid,reason="abandoned")
+    result=rpc("shared_compilation_call",request=release,request_id=s.digest(release))
+    assert result["state"]=="released"
+    assert rpc("shared_compilation_root_status",root_id=f.rid)["cleanup_verified"]
+    record=(f.path/"record.json").read_bytes()
+    # The selected published generation is NOT disposable. Retained
+    # lifecycle record and release proof survive removal of attempt bytes.
+    attempt=f.project/"state/image-build/attempts"/f.attempt
+    attempt.mkdir(parents=True)
+    fixture.write(attempt/"disposable","bytes")
+    shutil.rmtree(attempt)
+    assert rpc("shared_compilation_root_status",root_id=f.rid)["footprint_absent"]
+    assert (f.path/"record.json").read_bytes()==record
+    assert rows_unchanged(f)
+    with pytest.raises(SystemdBackendError):
+        rpc("shared_compilation_call",request=f.open,request_id=s.digest(f.open))
