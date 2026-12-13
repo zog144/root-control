@@ -366,9 +366,10 @@ class SharedStore:
     competing registrations; quiet must check *all* jobs under this root and
     actual service/slice/cgroup absence, with authoritative success for integrate.
     """
-    def __init__(self, directory, *, authorize, workspace_admit, quiet, backing_for=None):
+    def __init__(self, directory, *, authorize, workspace_admit, quiet, backing_for=None, selection_for=None):
         self.directory = Path(directory)
         self.backing_for = backing_for
+        self.selection_for = selection_for
         self.authorize, self.workspace_admit, self.quiet = authorize, workspace_admit, quiet
         need(all(callable(x) for x in (authorize, workspace_admit, quiet)),
              "trusted shared adapter required")
@@ -440,6 +441,8 @@ class SharedStore:
         with self._locked(project, rid) as path:
             record_path = path/"record.json"
             if not record_path.exists():
+                if request.get("operation")=="release" and request.get("reason")=="abandoned" and self.selection_for is not None:
+                    return self._abandon_unpublished(project,path,request,request_id,peer,project_identity)
                 need(request.get("operation") == "open" and not path.exists(),
                      "absent or incomplete shared root")
                 return self._open(project, path, request, request_id, peer, backing, project_identity)
@@ -485,7 +488,11 @@ class SharedStore:
                 result["state"]="absent"
                 return result
             p=path/"record.json"
-            if not p.exists():return result
+            if not p.exists():
+                if request.get("operation")=="release" and request.get("reason")=="abandoned" and self.selection_for is not None:
+                    self._unpublished(path)
+                    result["state"]="pending"
+                return result
             record=self._read_record(path,barrier=True)
             need(record["peer"]==list(peer) and record["project_identity"]==project_identity
                  and record["project_root"]==str(project) and record["binding"]["root_id"]==rid,
@@ -496,7 +503,11 @@ class SharedStore:
                 return record["receipts"][request_id]
             if record["pending"] and record["pending"]["id"]==request_id:
                 result["state"]="pending"  # exact lifecycle retry supported
+            elif (record["state"]=="opening" and record["pending"] is None
+                  and request.get("operation")=="release" and request.get("reason")=="abandoned"):
+                result["state"]="pending"
             elif (record["state"] in ("ready","released") and record["pending"] is None
+                  and not (record["state"]=="released" and request.get("operation")=="open")
                   and not list(path.glob("record.json.*.pending"))):
                 result["state"]="absent"
             # Interrupted initial import stays unresolved; never recopy.
@@ -610,6 +621,39 @@ class SharedStore:
         record["tokens"]={rel:token(root/rel) for rel in logical}
         record["state"]="ready"
         return self._receipt(path,record,key,"ready")
+
+    def _unpublished(self,path):
+        # Before record.json publication the importer cannot create root or
+        # jobs. Only empty directory / exact replace_json temporary names
+        # are eligible; never remove unknown storage or mount substitutions.
+        if not path.exists():return
+        no_mounts(path)
+        self._private(path)
+        for p in path.iterdir():
+            st=p.lstat()
+            need(re.fullmatch(r"record\.json\.[A-Za-z0-9_-]+\.pending",p.name)
+                 and stat.S_ISREG(st.st_mode) and st.st_uid==st.st_gid==0
+                 and st.st_nlink==1 and stat.S_IMODE(st.st_mode)==0o600,
+                 "unrecognized unpublished shared root footprint")
+
+    def _abandon_unpublished(self,project,path,request,key,peer,project_identity):
+        fields(request,"operation root_id reason")
+        self._unpublished(path)
+        binding=self.selection_for(project,peer,request["root_id"])
+        need(binding["root_id"]==request["root_id"] and self.authorize(project,binding,peer) is True,
+             "shared abandonment not authorized")
+        need(self.quiet(binding,None,False) is True,"shared root cleanup unproven")
+        if not path.exists():
+            path.mkdir(mode=0o700)
+            synchronize_directory(path.parent)
+        # Retain any interrupted metadata temporary as history; it cannot
+        # authorize a job or start an import. No compiler content is opened.
+        record=dict(schema=1,binding=binding,peer=list(peer),project_root=str(project),
+                    project_identity=project_identity,state="opening",pending=None,
+                    receipts={},prefix=[],workspace=None,base={},rows={},packages={},
+                    base_packages={},tokens={},io=None,integrations=[])
+        self._save(path,record)
+        return self._release(path,record,request,key)
 
     def _next(self, record, req):
         idx=len(record["prefix"])

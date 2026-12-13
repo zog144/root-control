@@ -116,7 +116,8 @@ class SharedExecution:
         self.approvals=Path(approvals)
         self.journal_barrier=journal_barrier
         self.store=SharedStore(store,authorize=self.authorize,workspace_admit=self.workspace_admit,
-                               quiet=self.quiet,backing_for=self.backing_for)
+                               quiet=self.quiet,backing_for=self.backing_for,
+                               selection_for=lambda p,peer,rid:self.grant(p,peer,rid)["selection"])
         self.store._private(self.approvals)
         self.store._private(self.store.directory)
 
@@ -505,6 +506,10 @@ class SharedExecution:
             if op.endswith("_status"):
                 self.grant(project,peer,req["root_id"])
                 return self.store.status(project,req,key,_peer=peer)
+            if req.get("operation")=="release" and req.get("reason")=="abandoned":
+                self.grant(project,peer,req["root_id"])
+                own=self._area(project)/req["root_id"]
+                if not (own/"record.json").exists():self._ordinary_quiet(project)
             if req.get("operation")=="open":
                 self.authorize(project,req,peer)
                 own=self._area(project)/req["root_id"]
