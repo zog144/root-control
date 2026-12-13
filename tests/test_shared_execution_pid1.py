@@ -71,6 +71,13 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
     p=approvals/(hashlib.sha256(str(f.project).encode()).hexdigest()+"-"+f.rid+".json")
     save(p,grant);p.chmod(0o600)
     socketpath=f.store.parent/"control.sock"
+    # Nonroot case exercises actual production configured startup and the
+    # real static stop hook / authenticated journal broker, not a stub.
+    config=f.store.parent/"shared-execution.json"
+    if uid:
+        save(config,dict(schema="zog-shared-startup-v1",mode="enabled"));config.chmod(0o600)
+        helper=f.store.parent/"journal-wait"
+        subprocess.run(["gcc","-static","-O2",str(Path(s.__file__).parent/"native/journal-wait.c"),"-o",str(helper)],check=True)
     def start_daemon(interrupt=False):
         socketpath.unlink(missing_ok=True)
         pid=os.fork()
@@ -88,6 +95,17 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
                     assert e.CAPABILITY_COMPLETE is False
                     e.CAPABILITY_COMPLETE=True
                 systemd=BusctlSystemdBackend()
+                if uid:
+                    from zog.root_control.journal_barrier import JournalBarrier
+                    from zog.root_control.shared_startup import configured_daemon
+                    barrier=JournalBarrier(directory=f.store.parent/"journal-records",
+                        socket_path=f.store.parent/"journal-broker/socket",helper=helper)
+                    barrier.start()
+                    with configured_daemon(socketpath,journal_barrier=barrier,socket_group_gid=uid,
+                            config=config,store=f.store,approvals=approvals,systemd_backend=systemd,
+                            ordinary_directory=f.store.parent/"ordinary") as daemon:
+                        daemon.serve()
+                    os._exit(72)
                 ordinary=BuildBackend(systemd,directory=f.store.parent/"ordinary")
                 shared=e.SharedExecution(systemd,f.store,approvals,ordinary)
                 daemon=RootControlDaemon(socketpath,systemd_backend=systemd,shared_execution=shared,
@@ -149,7 +167,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
         while not socketpath.exists():
             assert time.monotonic()<deadline
             time.sleep(.05)
-        if via_box:
+        if via_box or uid:
             from zog.box_control.shared_protocol import CAPABILITIES
             assert rpc("shared_compilation_capabilities")==CAPABILITIES
         else:
@@ -211,6 +229,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
                 assert time.monotonic()<deadline,observed
                 time.sleep(.1)
             assert observed["shared_terminal"]["success"] is (not cancel)
+            if uid:assert observed["shared_terminal"]["journal_status"]=="synchronized"
             assert observed["properties"]
             assert observed["cgroup_io"]["job_id"]==jid and observed["cgroup_io"]["invocation_id"]==observed["invocation_id"]
             assert dict(observed["properties"])["RootDirectory"]==str(f.root)
@@ -224,6 +243,12 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
             terminal=rpc("shared_build_observe",**common)
             assert terminal["terminal"]["success"] is (not cancel) and "io" in terminal
             assert terminal["last_live_io"] is not None
+            if uid:
+                assert terminal["terminal"]["journal_status"]=="synchronized"
+                saved=json.loads((f.path/"jobs"/(jid+".json")).read_text())
+                receipt=json.loads((f.store.parent/"journal-records"/(saved["journal_barrier_token"]+".json")).read_text())
+                assert receipt["status"]=="synchronized" and receipt["invocation_id"]==terminal["terminal"]["invocation_id"]
+                print("ZOG_SHARED_CONFIGURED_BROKER_PASS",jid,receipt["status"])
             assert terminal["final_slice_io"]["available"] is True
             assert terminal["final_slice_io"]["cgroup"].endswith(prepared["slice_name"])
             assert terminal["final_slice_io"]["devices"] is not None
