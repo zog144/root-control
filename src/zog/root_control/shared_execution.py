@@ -533,7 +533,17 @@ class SharedExecution:
                 own=self._area(project)/req["root_id"]
                 if not (own/"record.json").exists():self._ordinary_quiet(project)
             if self.mode=="recovery":
-                need(req.get("operation") in ("release","workspace-release"),
+                # An applying delta must roll forward its exact durable plan;
+                # recovery mode never begins a new integration or recopy.
+                applying=False
+                if req.get("operation")=="integrate":
+                    self.grant(project,peer,req["root_id"])
+                    with self.store._locked(project,req["root_id"],readonly=True) as path:
+                        if (path/"record.json").exists():
+                            record=self.store._read_record(path,barrier=True)
+                            pending=record.get("pending")
+                            applying=bool(pending and pending["id"]==key and pending["phase"]=="applying")
+                need(req.get("operation") in ("release","workspace-release") or applying,
                      "shared recovery mode refuses new execution/integration")
             if req.get("operation")=="open":
                 need(self.mode!="enabled" or peer[0]!=0,"journal-enabled shared execution requires nonroot peer")
@@ -862,9 +872,15 @@ class SharedExecution:
         child=raw.get("child_identity")
         if child:
             root=Path("/proc")/str(child["pid"])/"root"
-            need(inode(root.stat())==record["root_token"][:2] and
-                 all(inode((root/"image-build"/label).stat())==side["anchors"][label]["inode"]
-                     for label in ("source","output")),"live shared mount identity differs")
+            try:
+                matches=inode(root.stat())==record["root_token"][:2] and all(
+                    inode((root/"image-build"/label).stat())==side["anchors"][label]["inode"]
+                    for label in ("source","output"))
+            except FileNotFoundError as exc:
+                # A short-lived command may exit between PID1 and /proc
+                # readback. Do not fabricate success; retry observation only.
+                raise SystemdBackendError("live shared child mount readback disappeared") from exc
+            need(matches,"live shared mount identity differs")
         obj=self.systemd._get_unit_path(unit)
         need(obj is not None,"shared service disappeared during readback")
         service="org.freedesktop.systemd1.Service"

@@ -222,7 +222,7 @@ def test_actual_shared_pipeline(make,count,uid,cut,cancel,via_box,monkeypatch):
             while True:
                 try:observed=rpc("shared_build_observe",**common)
                 except SystemdBackendError as exc:
-                    if str(exc)!='live build child PID/cgroup unavailable':raise
+                    if str(exc) not in ('live build child PID/cgroup unavailable','live shared child mount readback disappeared'):raise
                     assert time.monotonic()<deadline
                     time.sleep(.1);continue
                 if observed.get("shared_terminal"):break
