@@ -383,6 +383,55 @@ class SharedExecution:
         no_mounts(parent)
         need(not parent.exists() and not parent.is_symlink(),"workspace anchors retained")
 
+    def _job_names(self,project,job):
+        unit=f"zog-{project.name}-build{job}"
+        return dict(unit_name=unit+".service",slice_name=unit+".slice")
+
+    def _cleaned_job(self,project,path,side):
+        job=side["job_id"]
+        p=path/"jobs"/(job+".json")
+        if side.get("preparation_absent") is True:
+            need(not p.exists() and not p.is_symlink() and side.get("cancelled_before_start") is True,
+                 "retired unprepared job has acquired a record")
+            info=self._job_names(project,job)
+        else:
+            info=json.loads(p.read_text())
+            need(info.get("process_cleanup_complete") is True,"shared cleanup evidence differs")
+        need(side.get("cleaned") is True,"shared job cleanup unproven")
+        self._absent(project,info)
+        anchor=self._anchor_parent(path,job)
+        no_mounts(anchor)
+        need(not anchor.exists() and not anchor.is_symlink(),"cleaned anchor retained")
+        return True
+
+    def _retire_unstarted(self,project,path,side,sidepath,info):
+        # A start is possible only after the protected ordinary record has
+        # durably recorded start_attempted. Never retire an uncertain start.
+        need(not info or not info.get("start_attempted"),"attempted start cannot be abandoned")
+        self._absent(project,info or self._job_names(project,side["job_id"]))
+        side["cancelled_before_start"]=True
+        side["preparation_absent"]=info is None
+        side["terminal"]=dict(success=False,reason="not-started")
+        side["io"]=None
+        # Durable cancellation fence BEFORE removing any prepared anchors.
+        replace_json(sidepath,side)
+        self._drop_anchors(path,side["job_id"],side,sidepath)
+        if info is not None:
+            info["process_cleanup_complete"]=True
+            replace_json(path/"jobs"/(side["job_id"]+".json"),info)
+        side["cleaned"]=True
+        replace_json(sidepath,side)
+        self._cleaned_job(project,path,side)
+
+    @staticmethod
+    def _historical(side):
+        out=dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),
+                 last_live_io=side.get("last_live_io"),final_slice_io=side.get("final_slice_io"))
+        if side.get("cancelled_before_start"):
+            out.update(cancelled_before_start=True,preparation_absent=side["preparation_absent"],
+                       start_attempted=False,process_cleanup_complete=True)
+        return out
+
     def quiet(self,binding,workspace,success):
         project=project_of(binding);path=self._area(project)/binding["root_id"]
         no_mounts(path)
@@ -392,12 +441,7 @@ class SharedExecution:
         selected=[]
         for p in (path/"shared-jobs").glob("*.json"):
             side=json.loads(p.read_text())
-            job=path/"jobs"/p.name
-            need(job.exists(),"shared job preparation unresolved")
-            info=json.loads(job.read_text())
-            need(side.get("cleaned") is True and info.get("process_cleanup_complete") is True,
-                 "shared job cleanup unproven")
-            self._absent(project,info)
+            self._cleaned_job(project,path,side)
             for p in side["workspace_paths"].values():no_mounts(Path(p))
             if workspace and side["workspace_request"]==workspace["id"]:
                 selected.append(side)
@@ -497,7 +541,9 @@ class SharedExecution:
                 side=json.loads(p.read_text())
                 info_path=path/"jobs"/p.name
                 info=json.loads(info_path.read_text()) if info_path.exists() else {}
-                cleaned=side.get("cleaned") is True and info.get("process_cleanup_complete") is True
+                cleaned=side.get("cleaned") is True and (info.get("process_cleanup_complete") is True
+                    or side.get("preparation_absent") is True and side.get("cancelled_before_start") is True
+                    and not info_path.exists() and not info_path.is_symlink())
                 out["jobs"].append(dict(job_id=side["job_id"],request_id=side["request_id"],
                     workspace_request=side["workspace_request"],invocation_id=side.get("invocation_id"),
                     process_cleanup_complete=cleaned,resources_released=cleaned,
@@ -550,7 +596,7 @@ class SharedExecution:
             sidepath=self._side(path,job)
             # Retain historical readback and exact cleaned retry after the
             # workspace is integrated or the root has been released.
-            if sidepath.exists() and action in ("observe","cleanup"):
+            if sidepath.exists() and action in ("observe","cleanup","cancel"):
                 historical=json.loads(sidepath.read_text())
                 need(historical["root_id"]==rid and historical["workspace_id"]==wid
                      and historical["workspace_request"]==wkey and historical["peer"]==list(peer)
@@ -558,15 +604,13 @@ class SharedExecution:
                      "foreign shared job binding")
                 if historical.get("cleaned") is True:
                     self.authorize(project,record["binding"],peer)
-                    info=json.loads((path/"jobs"/(job+".json")).read_text())
-                    self._absent(project,info)
-                    anchor=self._anchor_parent(path,job)
-                    no_mounts(anchor)
-                    need(not anchor.exists() and not anchor.is_symlink(),"cleaned anchor retained")
-                    need(info.get("process_cleanup_complete") is True,"shared cleanup evidence differs")
+                    self._cleaned_job(project,path,historical)
                     if action=="cleanup":return True
-                    return dict(exists=False,terminal=historical.get("terminal"),io=historical.get("io"),
-                                last_live_io=historical.get("last_live_io"),final_slice_io=historical.get("final_slice_io"))
+                    if action=="cancel":
+                        need(historical.get("cancelled_before_start") is True and req["expected_invocation_id"] is None,
+                             "cleaned cancellation identity differs")
+                        return None
+                    return self._historical(historical)
             w=record["workspace"]
             need(w is not None and w["id"]==wkey,"foreign workspace request")
             self.authorize(project,record["binding"],peer)
@@ -590,7 +634,10 @@ class SharedExecution:
                 side=json.loads(sidepath.read_text())
                 need(all(side.get(k)==v for k,v in common.items()),"foreign shared job binding")
             else:
-                need(action=="prepare","shared job was not prepared")
+                need(action=="prepare" or action=="cancel" and req["expected_invocation_id"] is None,
+                     "shared job was not prepared")
+                need(not (path/"jobs"/(job+".json")).exists() and not (path/"jobs"/(job+".json")).is_symlink(),
+                     "unbound shared finite job")
                 # IDs are never recycled within any shared root.
                 for area in self.store.directory.iterdir():
                     for other in area.iterdir():
@@ -600,12 +647,12 @@ class SharedExecution:
                     raise SystemdBackendError("ordinary job identity reused")
                 unit=f"zog-{project.name}-build{job}"
                 self._absent(project,dict(unit_name=unit+".service",slice_name=unit+".slice"))
-                side=dict(common,request=req["request"],cleaned=False,
+                side=dict(common,request=req.get("request"),cleaned=False,
                           workspace_paths={k:w["request"][k] for k in ("source","output")})
                 replace_json(sidepath,side)
             if action in ("prepare","start"):
                 need(wire==side["request"],"shared job request differs")
-                need(not side["cleaned"],"shared job already cleaned")
+                need(not side["cleaned"] and not side.get("cancelled_before_start"),"shared job already cleaned or cancelled")
                 if action=="start":
                     saved=json.loads((path/"jobs"/(job+".json")).read_text())
                     need(not saved.get("start_attempted"),"build start already attempted; inspect existing job")
@@ -617,7 +664,14 @@ class SharedExecution:
                 return dict(result,request=side["request"],shared_binding={k:common[k] for k in
                             ("root_id","workspace_id","workspace_request")},request_id=request_id)
             jobpath=path/"jobs"/(job+".json")
-            info=json.loads(jobpath.read_text())
+            info=json.loads(jobpath.read_text()) if jobpath.exists() else None
+            if action=="cancel" and req["expected_invocation_id"] is None and (info is None or not info.get("start_attempted")):
+                self._retire_unstarted(project,path,side,sidepath,info)
+                return None
+            if side.get("cancelled_before_start") and action=="cleanup":
+                self._retire_unstarted(project,path,side,sidepath,info)
+                return True
+            need(info is not None,"shared job preparation unresolved")
             if info.get("start_attempted") and not side.get("anchor_cleanup"):
                 bind=self._anchor_bindings(path,job,side)
                 backend=SharedFiniteBackend(self.systemd,path,record,w,self.journal_barrier,bind)
@@ -625,9 +679,6 @@ class SharedExecution:
                 if side["cleaned"]:return dict(exists=False,terminal=side.get("terminal"),io=side.get("io"),last_live_io=side.get("last_live_io"),final_slice_io=side.get("final_slice_io"))
                 return self._observe(backend,project,record,w,job,info,side,sidepath,peer)
             if action=="cancel":
-                if req["expected_invocation_id"] is None and not info.get("start_attempted"):
-                    self._absent(project,info)
-                    return None
                 hex_id(req["expected_invocation_id"],32)
                 need(not side["cleaned"],"shared job already cleaned")
                 observed=self._observe(backend,project,record,w,job,info,side,sidepath,peer)
