@@ -511,6 +511,7 @@ class SharedExecution:
             fields(request,common)
             need(self.mode=="enabled" or self.mode is None and CAPABILITY_COMPLETE,
                  "shared capability not yet accepted")
+            need(self.mode!="enabled" or peer[0]!=0,"journal-enabled shared execution requires nonroot peer")
             need(self._matching_grant(project,peer),"no selected shared Project/peer grant")
             return dict(contract=CONTRACT,features=["lifecycle","finite-jobs","authoritative-status",
                                                     "inventory-reference-v1","root-cleanup-proof-v1"])
@@ -530,6 +531,7 @@ class SharedExecution:
                 need(req.get("operation") in ("release","workspace-release"),
                      "shared recovery mode refuses new execution/integration")
             if req.get("operation")=="open":
+                need(self.mode!="enabled" or peer[0]!=0,"journal-enabled shared execution requires nonroot peer")
                 self.authorize(project,req,peer)
                 own=self._area(project)/req["root_id"]
                 if not own.exists():
@@ -546,6 +548,8 @@ class SharedExecution:
             return self.root_status(project,request["root_id"],peer)
         need(op in JOBS,"unsupported shared finite operation")
         action=op.removeprefix("shared_build_")
+        if action in ("prepare","start"):
+            need(self.mode!="enabled" or peer[0]!=0,"journal-enabled shared execution requires nonroot peer")
         if self.mode=="recovery":
             need(action in ("observe","cancel","cleanup"),"shared recovery mode refuses new jobs")
         fields(request,common+" root_id workspace_id workspace_request job_id request_id"+
@@ -662,6 +666,10 @@ class SharedExecution:
             else:
                 need(action=="prepare" or action=="cancel" and req["expected_invocation_id"] is None,
                      "shared job was not prepared")
+                if action=="prepare":
+                    for prior_path in (path/"shared-jobs").glob("*.json"):
+                        need(json.loads(prior_path.read_text()).get("cleaned") is True,
+                             "shared workspace has unfinished privileged job intent")
                 need(not (path/"jobs"/(job+".json")).exists() and not (path/"jobs"/(job+".json")).is_symlink(),
                      "unbound shared finite job")
                 # IDs are never recycled within any shared root.
@@ -675,6 +683,7 @@ class SharedExecution:
                 self._absent(project,dict(unit_name=unit+".service",slice_name=unit+".slice"))
                 side=dict(common,request=req.get("request"),cleaned=False,
                           workspace_paths={k:w["request"][k] for k in ("source","output")})
+                if action=="cancel":side["cancelled_before_start"]=True
                 replace_json(sidepath,side)
             if action in ("prepare","start"):
                 need(wire==side["request"],"shared job request differs")

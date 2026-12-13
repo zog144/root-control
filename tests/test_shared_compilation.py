@@ -355,3 +355,47 @@ def test_explicit_state_mount_selection_and_substitution(make):
         release=dict(operation="release",root_id=f.rid,reason="abandoned")
         assert execution.store.call(f.project,release,s.digest(release),_peer=(0,0))["state"]=="released"
     finally:subprocess.run(["umount",str(state)],check=True)
+
+
+@pytest.mark.parametrize("cut",["before-directory","after-directory","before-record-rename","during-import"])
+def test_abandon_unwanted_initial_open_without_recopy(make,cut,monkeypatch):
+    f=make();execution=execution_grant(f)
+    # This lane exercises storage with the actual approved grant and no jobs.
+    # Use actual PID1 cancellation/absence checks in the PID1 fixture.
+    execution.store.quiet=lambda *_:True
+    orig=s.snapshot
+    def no_copy(*args,**kwargs):pytest.fail("unwanted compiler import repeated")
+    if cut=="after-directory":
+        f.path.parent.mkdir(mode=0o700);f.path.mkdir(mode=0o700)
+    elif cut=="before-record-rename":
+        f.path.parent.mkdir(mode=0o700);f.path.mkdir(mode=0o700)
+        p=f.path/"record.json.partial.pending";p.write_bytes(b"{");p.chmod(0o600)
+    elif cut=="during-import":
+        def interrupted(source,target,*args,**kwargs):
+            target.mkdir(mode=0o755)
+            (target/"partial").write_bytes(b"partial")
+            raise OSError("interrupted import")
+        monkeypatch.setattr(s,"snapshot",interrupted)
+        with pytest.raises(OSError,match="interrupted import"):
+            execution.store.call(f.project,f.open,s.digest(f.open),_peer=(0,0))
+        assert f.record()["state"]=="opening"
+    monkeypatch.setattr(s,"snapshot",no_copy)
+    release=dict(operation="release",root_id=f.rid,reason="abandoned")
+    receipt=execution.store.call(f.project,release,s.digest(release),_peer=(0,0))
+    assert receipt["state"]=="released"
+    assert execution.store.call(f.project,release,s.digest(release),_peer=(0,0))==receipt
+    assert execution.store.status(f.project,f.open,s.digest(f.open),_peer=(0,0))["state"]=="unresolved"
+    assert f.record()["binding"]==f.open and f.record()["io"] is None
+    assert not f.root.exists() and rows(f.source,True)==f.original
+    with pytest.raises(SystemdBackendError):
+        execution.store.call(f.project,f.open,s.digest(f.open),_peer=(0,0))
+
+
+def test_unpublished_foreign_footprint_refused(make):
+    f=make();execution=execution_grant(f)
+    f.path.parent.mkdir(mode=0o700);f.path.mkdir(mode=0o700)
+    (f.path/"unknown").mkdir()
+    release=dict(operation="release",root_id=f.rid,reason="abandoned")
+    with pytest.raises(SystemdBackendError,match="unrecognized unpublished"):
+        execution.store.call(f.project,release,s.digest(release),_peer=(0,0))
+    assert (f.path/"unknown").is_dir() and not (f.path/"record.json").exists()
