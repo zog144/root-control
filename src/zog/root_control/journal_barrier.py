@@ -140,7 +140,12 @@ class JournalBarrier:
         if type(ended) is not int or ended <= 0: return None
         keys = ('RootDirectory','User','Group','ExitType','Type','Restart',
                 'ProtectSystem','KillMode','WorkingDirectory','ExecStart',
-                'PrivateNetwork','NoNewPrivileges','CapabilityBoundingSet','RuntimeMaxUSec')
+                'PrivateNetwork','NoNewPrivileges','CapabilityBoundingSet','RuntimeMaxUSec',
+                # Shared finite jobs require independent mount and accounting
+                # properties if PID1 unloads the service before observation.
+                'BindPaths','BindReadOnlyPaths','ExecStopPost','IOAccounting',
+                'PrivateDevices','PrivateTmp','MountAPIVFS','MemoryMax','TasksMax',
+                'Slice','Transient','FragmentPath','DropInPaths')
         return dict(invocation_id=invocation, boot_id=boot_id(),
                     ExecMainCode=code, ExecMainStatus=status,
                     ExecMainExitTimestampMonotonic=ended, result=snapshot.get('Result'),

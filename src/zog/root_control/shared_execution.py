@@ -176,6 +176,10 @@ class SharedExecution:
         return False
 
     def _active(self):
+        anchors=self.approvals/"workspace-anchors"
+        if anchors.exists() or anchors.is_symlink():
+            self.store._private(anchors)
+            if any(anchors.iterdir()):return True
         # All records, including incomplete root creation, interlock ordinary
         # mutations. This intentionally fences globally when the candidate
         # is configured; no unsafe inference from Project name aliases.
@@ -451,6 +455,7 @@ class SharedExecution:
         project=project_of(binding);path=self._area(project)/binding["root_id"]
         no_mounts(path)
         self._anchors_absent(path)
+        self._ordinary_quiet(project)
         if workspace:
             for label in ("source","output"):no_mounts(Path(workspace["request"][label]))
         selected=[]
@@ -778,6 +783,51 @@ class SharedExecution:
         need(len(text)<=65536,"cgroup I/O evidence exceeds bounded record")
         return dict(job_id=job,boot_id=boot_id(),invocation_id=invocation,io_stat=text)
 
+    def _recover_hook(self,backend,project,record,job,info,side,raw,peer):
+        # BuildBackend has already authenticated the broker's ordinary
+        # exit evidence. Require the extra shared bind/limit evidence too.
+        token=info.get("journal_barrier_token")
+        if not token or not self.journal_barrier or raw.get("journal_barrier",{}).get("status")!="synchronized":
+            return None
+        evidence=self.journal_barrier.evidence(token,unit=info["unit_name"],job_id=job,uid=peer[0])
+        if evidence is None:return None
+        props=evidence["properties"];inv=evidence["invocation_id"];hex_id(inv,32)
+        need(inv!="0"*32 and side.get("invocation_id",inv)==inv and evidence["boot_id"]==boot_id(),
+             "shared exit hook invocation differs")
+        request=info["request"];limits=request["resource_limits"]
+        expected=dict(IOAccounting=True,PrivateDevices=True,PrivateTmp=True,MountAPIVFS=True,
+                      MemoryMax=limits["memory-maximum-bytes"],TasksMax=limits["thread-count-maximum"],
+                      Slice=info["slice_name"],Transient=True)
+        need(all(props.get(k)==v for k,v in expected.items()) and not props.get("DropInPaths")
+             and props.get("FragmentPath") in ("","/run/systemd/transient/"+info["unit_name"]),
+             "shared exit hook properties differ")
+        binds=[[side["anchors"][k]["path"],"/image-build/"+k] for k in ("source","output")]
+        readonly=[[str(self.journal_barrier.socket_path.parent),"/run/zog-journal"],
+                  [str(self.journal_barrier.helper),"/run/zog-journal/wait"]]
+        need(self.systemd._normalize_bind_paths(props.get("BindPaths"))==binds and
+             self.systemd._normalize_bind_paths(props.get("BindReadOnlyPaths"))==readonly and
+             self.systemd._normalize_exec_start(props.get("ExecStopPost"))==["/run/zog-journal/wait",token],
+             "shared exit hook bind or command differs")
+        # No live service/cgroup remains; the retained slice may still exist.
+        need(self.systemd._get_unit_path(info["unit_name"]) is None,"shared service still exists")
+        for current,dirs,_files in os.walk("/sys/fs/cgroup",followlinks=False):
+            need(info["unit_name"] not in dirs,"shared service cgroup retained")
+        sl=self.systemd.observe(project_root=project,unit_name=info["slice_name"])
+        if sl.get("control_group"):
+            need(backend.cgroup_empty(sl["control_group"]),"shared slice contains processes")
+        sample=self._slice_sample(project,info)
+        side["io"]=dict(cgroup=None,devices=None,manager_read_bytes=None,manager_write_bytes=None,
+                        sampled_at=time.time(),retained_slice=sample)
+        measured=self._io_evidence(job,inv,sample)
+        if measured is not None:side["cgroup_io"]=measured
+        code,status,ended=(evidence[k] for k in ("ExecMainCode","ExecMainStatus","ExecMainExitTimestampMonotonic"))
+        need(type(code) is int and code in (1,2,3) and type(status) is int and
+             type(ended) is int and ended>0,"shared exit hook terminal evidence malformed")
+        side["invocation_id"]=inv
+        return dict(invocation_id=inv,boot_id=boot_id(),code=code,status=status,ended=ended,
+                    result=evidence["result"],journal_status="synchronized",
+                    success=code==1 and status==0 and evidence["result"]=="success")
+
     def _observe(self,backend,project,record,w,job,info,side,sidepath,peer):
         raw=backend.observe(project_root=project,job_id=job,
                             build_root_id=record["binding"]["root_id"],_peer=peer)
@@ -787,12 +837,18 @@ class SharedExecution:
             # less-specific isolated exit-hook result to the shared client.
             raw.pop("terminal_evidence",None)
             saved=side.get("terminal")
+            if saved is None:
+                saved=self._recover_hook(backend,project,record,job,info,side,raw,peer)
+                if saved is not None:
+                    side["terminal"]=saved
+                    replace_json(sidepath,side)
             if saved and saved.get("invocation_id") and saved.get("boot_id")==boot_id():
                 inv=saved["invocation_id"]
                 raw.update(invocation_id=inv,terminal_evidence=dict(boot_id=saved["boot_id"],
                     invocation_id=inv,ExecMainCode=saved["code"],ExecMainStatus=saved["status"],
                     ExecMainExitTimestampMonotonic=saved["ended"],result=saved["result"]))
                 if side.get("cgroup_io"):raw["cgroup_io"]=side["cgroup_io"]
+                raw["shared_terminal"]=saved
             return raw
         props=dict(raw["properties"])
         unit=info["unit_name"]
@@ -830,7 +886,9 @@ class SharedExecution:
             code,status,ended=(raw.get(k) for k in ("ExecMainCode","ExecMainStatus","ExecMainExitTimestampMonotonic"))
             journal=raw.get("journal_barrier",{}).get("status")
             need(type(code) is int and code in (1,2,3) and type(status) is int and
-                 type(ended) is int and ended>0 and journal in ("synchronized","not-enabled"),
+                 type(ended) is int and ended>0 and
+                 (journal=="synchronized" if info.get("journal_barrier_token") or self.mode=="enabled"
+                  else journal=="not-enabled"),
                  "shared terminal result unknown")
             terminal=dict(invocation_id=inv,boot_id=boot_id(),code=code,status=status,
                           ended=ended,result=raw.get("result"),journal_status=journal,
