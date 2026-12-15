@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
     /* Independent total deadline, including connect and short reads. */
     alarm(2);
     signal(SIGPIPE, SIG_IGN);
-    strcpy(address.sun_path, "/run/zog-journal/socket");
+    strcpy(address.sun_path, "/run/zog-journal-broker/socket");
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || connect(fd, (struct sockaddr*)&address, sizeof address)) return 75;
     memcpy(request, argv[1], 64); request[64]='\n';
