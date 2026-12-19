@@ -1,3 +1,4 @@
+import argparse
 import os
 import socket
 import struct
@@ -309,6 +310,11 @@ class RootControlDaemon:
 
 
 def main():
+    # Help must exit before any privileged or configured daemon startup.
+    argparse.ArgumentParser(
+        prog="root-control", description="Zog privileged local execution daemon"
+    ).parse_args()
+
     # Environment override is for root-control deployment/testing only. The
     # box-control public API itself has no environment-variable configuration.
     socket_path = os.environ.get("ROOT_CONTROL_SOCKET", str(DEFAULT_SOCKET))
