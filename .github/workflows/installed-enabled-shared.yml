@@ -1,0 +1,63 @@
+name: Installed enabled shared pipeline
+on:
+  push:
+    branches: [regular/installed-enabled-shared-proof-20261220]
+    paths:
+      - 'tests/acceptance/installed_enabled_shared_pipeline.py'
+      - '.github/workflows/installed-enabled-shared.yml'
+  pull_request:
+    paths:
+      - 'tests/acceptance/installed_enabled_shared_pipeline.py'
+      - '.github/workflows/installed-enabled-shared.yml'
+permissions:
+  contents: read
+jobs:
+  installed-enabled:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/root-control
+          ref: ad34e00f65abc2cfe43a280a673739e314d620e4
+          path: companions/root-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/box-control
+          ref: 007bc2ff8b87ee2270b74a1adb7b7ca46e83132c
+          path: companions/box-control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/zog
+          ref: d47d86b363824c718d9c165124cb55bbed12e0f9
+          path: companions/zog
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install exact accepted controller wheels outside source tree
+        run: |
+          test "$(git -C companions/root-control rev-parse HEAD)" = ad34e00f65abc2cfe43a280a673739e314d620e4
+          test "$(git -C companions/box-control rev-parse HEAD)" = 007bc2ff8b87ee2270b74a1adb7b7ca46e83132c
+          test "$(git -C companions/zog rev-parse HEAD)" = d47d86b363824c718d9c165124cb55bbed12e0f9
+          python -m venv "$RUNNER_TEMP/shared-venv"
+          py="$RUNNER_TEMP/shared-venv/bin/python"
+          "$py" -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
+          "$py" -m pip install --no-deps companions/root-control companions/box-control/box-control
+          site="$("$py" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')"
+          # Same independently pinned supporting namespace as existing Root CI;
+          # never shadow the two installed controller wheels.
+          for item in "$GITHUB_WORKSPACE"/companions/zog/src/zog/*; do
+            case "$(basename "$item")" in __init__.py|__pycache__|root_control|box_control) continue;; esac
+            test ! -e "$site/zog/$(basename "$item")"
+            cp -a "$item" "$site/zog/$(basename "$item")"
+          done
+      - name: Exercise installed configured daemon and actual nonroot Box client
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(ps -p 1 -o comm=)" = systemd
+          cd "$RUNNER_TEMP"
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted "$RUNNER_TEMP/shared-venv/bin/python" -I -B "$GITHUB_WORKSPACE/tests/acceptance/installed_enabled_shared_pipeline.py"
