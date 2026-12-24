@@ -1,4 +1,4 @@
-"""Actual installed Root67/Box client lifecycle, disposable hosted PID1 only.
+"""Actual installed candidate Root/accepted Box client lifecycle, disposable hosted PID1 only.
 
 Reuse the existing compiler byte fixture and static finite-job program.
 No module-gate override, simulated daemon, test-selected transport identity
@@ -97,6 +97,7 @@ def main():
         program.write_text(fixture.PROGRAM)
         subprocess.run(["gcc", "-static", "-O2", str(program), "-o",
                         str(f.source / "usr/bin/fixture")], check=True, timeout=60)
+        fixture.fixture.mount_placeholders(f)
         f.original = fixture.rows(f.source, True)
         f.manifest["outputs"] = f.original
         fixture.save(f.source.parent / "manifest.json", f.manifest)
@@ -164,6 +165,13 @@ def main():
             opened = call(f.open)
             assert call(f.open) == opened and opened["binding"]["uid"] == uid
             assert f.record()["io"]["completed_full_imports"] == 1
+            for rel in ("image-build", "image-build/source", "image-build/output"):
+                assert (f.root/rel).is_dir() and (f.root/rel).stat().st_mode & 0o777 == 0o555
+                assert (f.root/rel).stat().st_ino != (f.source/rel).stat().st_ino
+                assert rel not in f.record()["base"]
+            assert not list((f.root/"image-build/source").iterdir())
+            assert not list((f.root/"image-build/output").iterdir())
+            print("INSTALLED_INITIAL_EMPTY_RESERVED_SCAFFOLDS_ACCEPTED", flush=True)
             original_inode = (f.root/"usr/bin/compiler").stat().st_ino
             previous = "-"
             for i, package in enumerate(f.open["package_order"]):
