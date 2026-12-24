@@ -94,8 +94,11 @@ def projected(rows, full):
 def reserved(row, *, initial=False):
     first = row["path"].split("/")[0]
     if first == "image-build":
-        # Never let package data become a controller mount target.
-        need(initial and row["path"] == "image-build" and row["kind"] == "directory",
+        # Initial compiler inventories may carry the empty mount scaffolds.
+        # Verify them in snapshot() but omit them; _open creates fresh targets.
+        # Package outputs and all other descendants remain forbidden.
+        need(initial and row["path"] in ("image-build", "image-build/source", "image-build/output")
+             and row["kind"] == "directory",
              "reserved image-build mount path")
         return True
     if first in FACILITIES:
