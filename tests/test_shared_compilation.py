@@ -211,6 +211,95 @@ def test_refusals_preserve_root_and_explicit_abandon(make,case):
     assert rows(f.source,True)==f.original
 
 
+
+def refresh_compiler_inventory(f):
+    f.original=rows(f.source,True)
+    f.manifest["outputs"]=f.original
+    save(f.source.parent/"manifest.json",f.manifest)
+    f.open["compiler_manifest_identity"]=s.digest(f.manifest)
+
+
+def mount_placeholders(f):
+    for label in ("source","output"):
+        (f.source/"image-build"/label).mkdir(parents=True)
+    for p in (f.source/"image-build",f.source/"image-build/source",f.source/"image-build/output"):
+        p.chmod(0o755)
+    refresh_compiler_inventory(f)
+
+
+@pytest.mark.parametrize("policy",["full","development","development-final-sha256"])
+def test_initial_reserved_empty_scaffolds(make,policy):
+    f=make(policy)
+    mount_placeholders(f)
+    opened=f.call(f.open)
+    assert opened["state"]=="ready" and f.call(f.open)==opened
+    for rel in ("image-build","image-build/source","image-build/output"):
+        source=f.source/rel; target=f.root/rel
+        assert target.is_dir() and stat.S_IMODE(target.stat().st_mode)==0o555
+        assert source.stat().st_ino!=target.stat().st_ino
+        assert rel not in f.record()["base"] and rel not in f.record()["tokens"]
+    assert not list((f.root/"image-build/source").iterdir())
+    assert not list((f.root/"image-build/output").iterdir())
+    assert f.record()["io"]["completed_full_imports"]==1
+    assert rows(f.source,True)==f.original
+    assert f.call(dict(operation="release",root_id=f.rid,reason="abandoned"))["state"]=="released"
+
+
+@pytest.mark.parametrize("path,kind",[
+    ("image-build/unknown","directory"),
+    ("image-build/source/unknown","directory"),
+    ("image-build/output/foreign","file"),
+    ("image-build/source","symlink"),
+    ("image-build/output","file"),
+    ("image-build","symlink"),
+])
+def test_initial_reserved_foreign_manifest_refused(make,path,kind):
+    f=make()
+    mount_placeholders(f)
+    p=f.source/path
+    if p.is_dir():shutil.rmtree(p)
+    if kind=="directory":p.mkdir()
+    elif kind=="file":write(p,"foreign")
+    else:p.symlink_to("/tmp")
+    refresh_compiler_inventory(f)
+    with pytest.raises(SystemdBackendError,match="reserved image-build mount path"):
+        f.call(f.open)
+    assert not f.path.exists()
+    assert f.backend.status(str(f.project),f.open,s.digest(f.open),_peer=(0,0))["state"]=="absent"
+
+
+@pytest.mark.parametrize("case",["unlisted-child","substituted-symlink"])
+def test_initial_reserved_actual_substitution_refused(make,case):
+    f=make()
+    mount_placeholders(f)
+    p=f.source/"image-build/source"
+    if case=="unlisted-child":
+        write(p/"foreign","foreign")
+        error="unexpected shared input path"
+    else:
+        p.rmdir();p.symlink_to("/tmp")
+        error="shared input metadata differs"
+    with pytest.raises(SystemdBackendError,match=error):f.call(f.open)
+    assert f.record()["state"]=="opening"
+
+
+@pytest.mark.parametrize("label",["image-build","image-build/source","image-build/output"])
+def test_package_reserved_empty_scaffold_still_refused(make,label):
+    f=make()
+    f.call(f.open)
+    req=f.result("alpha")
+    output=Path(req["output"])
+    (output/label).mkdir(parents=True)
+    result=json.loads((output.parent/"result.json").read_text())
+    result["outputs"]=rows(output,f.full)
+    result["identity"]=s.digest({k:v for k,v in result.items() if k!="identity"})
+    save(output.parent/"result.json",result)
+    req.update(output_inventory=result["outputs"],result_identity=result["identity"])
+    with pytest.raises(SystemdBackendError,match="reserved image-build mount path"):
+        f.call(req)
+    assert f.record()["prefix"]==[]
+
+
 def test_full_import_mismatch_and_no_automatic_recopy(make):
     f=make("full")
     (f.source/"usr/bin/compiler").write_bytes(b"wrong")
@@ -234,9 +323,11 @@ def test_generation_and_peer_authority(make):
 
 
 @pytest.mark.skipif(os.environ.get("ZOG_SHARED_MOUNTS")!="1",reason="private mount lane")
-def test_same_device_bind_substitution_refused(make):
+@pytest.mark.parametrize("rel",["usr/bin","image-build/source","image-build/output"])
+def test_same_device_bind_substitution_refused(make,rel):
     f=make()
-    p=f.source/"usr/bin"
+    if rel.startswith("image-build/"):mount_placeholders(f)
+    p=f.source/rel
     subprocess.run(["mount","--bind",str(p),str(p)],check=True)
     try:
         with pytest.raises(SystemdBackendError,match="mount or inode substituted"):
