@@ -1,7 +1,7 @@
 name: Installed shared root lifecycle and retired-grant reclamation
 on:
   push:
-    branches: [regular/empty-reserved-mountpoints-20261224, regular/terminal-root-status-20261227]
+    branches: [regular/empty-reserved-mountpoints-20261224, regular/terminal-root-status-20261227, review/image-build-terminal-reclamation-20261227]
     paths:
       - 'src/zog/root_control/shared_compilation.py'
       - 'src/zog/root_control/shared_execution.py'
