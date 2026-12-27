@@ -209,7 +209,7 @@ class SharedExecution:
             need(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
                  "foreign historical job directory")
             for p in parent.iterdir():
-                need(re.fullmatch(r"[0-9a-f]{32}\\.json",p.name),"unrecognized historical job footprint")
+                need(re.fullmatch(r"[0-9a-f]{32}\.json",p.name),"unrecognized historical job footprint")
                 info=self._protected_metadata(p)
                 need(info["job_id"]==p.stem,"historical job identity differs")
                 if folder=="jobs":
