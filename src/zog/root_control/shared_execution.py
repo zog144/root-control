@@ -114,12 +114,15 @@ class SharedExecution:
     def __init__(self,systemd,store,approvals,ordinary,*,journal_barrier=None,mode=None):
         self.systemd,self.ordinary=systemd,ordinary
         self.approvals=Path(approvals)
+        # Exact archived grant bytes, outside the live approval namespace.
+        self.retired_approvals=self.approvals.with_name(self.approvals.name+"-retired")
         self.journal_barrier=journal_barrier
         need(mode in (None,"recovery","enabled"),"invalid shared execution mode")
         self.mode=mode
         self.store=SharedStore(store,authorize=self.authorize,workspace_admit=self.workspace_admit,
                                quiet=self.quiet,backing_for=self.backing_for,
-                               selection_for=lambda p,peer,rid:self.grant(p,peer,rid)["selection"])
+                               selection_for=lambda p,peer,rid:self.grant(p,peer,rid)["selection"],
+                               terminal_custody=self.terminal_custody)
         self.store._private(self.approvals)
         self.store._private(self.store.directory)
 
@@ -127,24 +130,105 @@ class SharedExecution:
     def is_shared(op):
         return op in LIFECYCLE|JOBS
 
-    def grant(self,project,peer,root_id):
-        # One owner-selected pipeline per Project. Selection is not a request
-        # argument or a caller-authored file under Project state.
+    @staticmethod
+    def _grant_name(project,root_id):
         hex_id(root_id,32)
-        p=self.approvals/(hashlib.sha256(str(project).encode()).hexdigest()+"-"+root_id+".json")
+        return hashlib.sha256(str(project).encode()).hexdigest()+"-"+root_id+".json"
+
+    def _protected_metadata(self,p):
+        # These files are kept beneath a controller-protected private root.
+        for parent in (p.parent,*p.parent.parents):
+            st=parent.lstat()
+            need(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
+                 "unprotected shared metadata ancestry")
         st=p.lstat()
         need(stat.S_ISREG(st.st_mode) and st.st_uid==st.st_gid==0 and st.st_nlink==1
-             and stat.S_IMODE(st.st_mode)==0o600,"unprotected shared execution grant")
-        with directory(self.approvals,(0,0)) as fd:mid=mount_id(fd)
-        g=read_json(p,(0,0),mid)
+             and stat.S_IMODE(st.st_mode)==0o600,"unprotected shared metadata")
+        with directory(p.parent,(0,0)) as fd:mid=mount_id(fd)
+        return read_json(p,(0,0),mid)
+
+    def _read_grant(self,parent,project,peer,root_id):
+        self.store._private(parent)
+        g=self._protected_metadata(parent/self._grant_name(project,root_id))
         fields(g,"schema project peer selection project_backing state_backing generation_inode")
         need(g["schema"]=="zog-shared-execution-selection-v1" and g["project"]==str(project)
              and g["peer"]==list(peer) and g["selection"]["root_id"]==root_id,
              "foreign shared execution grant")
+        return g
+
+    def grant(self,project,peer,root_id):
+        # The only execution-authorizing lookup remains the live directory.
+        g=self._read_grant(self.approvals,project,peer,root_id)
         need(g["project_backing"]==backing_identity(project,peer) and
              g["state_backing"]==backing_identity(project/"state",peer),
              "approved Project or STATE backing changed")
         return g
+
+    def terminal_custody(self,project,binding,peer):
+        """Read original protected grant as history, never as execution authority."""
+        name=self._grant_name(project,binding["root_id"])
+        live=self.approvals/name
+        archive=self.retired_approvals
+        old=archive/name
+        if token(archive) is not None:
+            self.store._private(archive)
+            need(archive.stat().st_gid==0,"foreign retired approval group")
+            no_mounts(archive)
+        present=[p for p in (live,old) if token(p) is not None]
+        need(len(present)==1,"missing or ambiguous historical shared grant")
+        g=self._read_grant(present[0].parent,project,peer,binding["root_id"])
+        need(g["selection"]==binding,"historical opening binding differs")
+        current=[backing_identity(project,peer),backing_identity(project/"state",peer)]
+        history=[g["project_backing"],g["state_backing"]]
+        for former,now in zip(history,current):
+            fields(former,"inode mount_id major_minor root source fstype boot_id")
+            hex_id(former["boot_id"],32)
+            need(type(former["mount_id"]) is int and former["mount_id"]>0
+                 and all(former[k]==now[k] for k in ("inode","major_minor","root","source","fstype"))
+                 and (former["boot_id"]!=now["boot_id"] or former["mount_id"]==now["mount_id"]),
+                 "historical Project or STATE backing differs")
+        need(history[0]["boot_id"]==history[1]["boot_id"] and
+             current[0]["boot_id"]==current[1]["boot_id"],"inconsistent backing boot evidence")
+        source=Path(binding["compiler_root"])
+        with directory(source,peer) as fd:
+            need(inode(os.fstat(fd))==g["generation_inode"] and
+                 mount_id(fd)==current[1]["mount_id"],"historical compiler backing differs")
+        manifest=read_json(source.parent/"manifest.json",peer,current[1]["mount_id"])
+        need(manifest["schema"]==2 and manifest["generation"]==binding["compiler_generation"]
+             and digest(manifest["inputs"])==binding["compiler_generation"]
+             and digest(manifest)==binding["compiler_manifest_identity"],"historical compiler manifest differs")
+        self._terminal_jobs(project,binding,peer)
+        return True
+
+    def _terminal_jobs(self,project,binding,peer):
+        path=self._area(project)/binding["root_id"]
+        for folder in ("shared-jobs","jobs"):
+            parent=path/folder
+            if token(parent) is None:continue
+            st=parent.lstat()
+            need(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022,
+                 "foreign historical job directory")
+            for p in parent.iterdir():
+                need(re.fullmatch(r"[0-9a-f]{32}\\.json",p.name),"unrecognized historical job footprint")
+                info=self._protected_metadata(p)
+                need(info["job_id"]==p.stem,"historical job identity differs")
+                if folder=="jobs":
+                    need(all(info[k]==v for k,v in self._job_names(project,p.stem).items()),
+                         "historical job systemd identity differs")
+                    need(self._side(path,p.stem).is_file(),"unbound historical job")
+                    continue
+                key=info["workspace_request"];hex_id(key)
+                rid=info["request_id"]
+                need(info["root_id"]==binding["root_id"] and info["peer"]==list(peer)
+                     and info["workspace_id"]==key[:32] and type(rid) is str
+                     and re.fullmatch(r"r1-[0-9a-f]+-[0-9a-f]{32}-[0-9a-f]{64}",rid)
+                     and hashlib.sha256(rid.encode()).hexdigest()[:32]==p.stem
+                     and type(info.get("terminal")) is dict,"historical job binding differs")
+                paths=info["workspace_paths"];fields(paths,"source output")
+                need(any(paths=={k:str(project/"state/image-build/attempts"/binding["attempt_id"]/
+                         "packages"/package/k) for k in ("source","output")}
+                         for package in binding["package_order"]),"foreign historical job workspace")
+                self._cleaned_job(project,path,info)
 
     def backing_for(self,project,peer,root_id):
         return self.grant(project,peer,root_id)["state_backing"]["mount_id"]
@@ -580,7 +664,6 @@ class SharedExecution:
         return self.job(project,request,action,peer)
 
     def root_status(self,project,rid,peer):
-        grant=self.grant(project,peer,rid)
         result=self.store.root_status(project,rid,_peer=peer)
         out=dict(root_id=rid,state=result["state"],
             binding=dict(project_root=str(project),uid=peer[0],gid=peer[1]),
