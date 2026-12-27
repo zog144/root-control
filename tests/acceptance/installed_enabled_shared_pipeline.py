@@ -256,6 +256,14 @@ def main():
             assert (f.path/"record.json").read_bytes()==original_record
             assert client("capabilities",check=False).returncode!=0
             assert client("shared_call",f.open,s.digest(f.open),check=False).returncode!=0
+            # Deliberately hide both job ledgers on the disposable fixture.
+            # The retained integrations still require terminal job evidence.
+            for n in ("jobs","shared-jobs"):(f.path/n).rename(f.path/(n+".hidden"))
+            try:
+                assert client("shared_reclamation_status",f.rid,check=False).returncode!=0
+            finally:
+                for n in ("jobs","shared-jobs"):(f.path/(n+".hidden")).rename(f.path/n)
+            assert client("shared_reclamation_status",f.rid)==proof
             print("INSTALLED_RETIRED_GRANT_RECLAMATION_PASS",flush=True)
             # A second opening is abandoned before any Root import or job.
             # Construct the exact retained producer checkpoint shape, then
