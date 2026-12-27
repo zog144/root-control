@@ -212,3 +212,33 @@ helper and authenticated synchronized broker receipts, plus two/eight
 package and cancellation/recovery fixtures. Native systemd252 and
 protected installer/reboot/Host writer fence still need independent proof.
 No source candidate can certify that native state.
+
+
+## Terminal root status after retiring an opening grant
+
+Only `shared_compilation_root_status` can inspect a durably released root
+without a current execution grant. The same authenticated Project/peer,
+canonical opening and release receipt, retained integration/job history,
+and actual absence of execution resources remain required. A missing grant
+or missing root directory alone does not prove release.
+
+Preserve the original protected grant bytes under the same canonical
+`SHA256(Project)-root_id.json` basename in the fixed sibling directory
+`/var/lib/zog/shared-build-approvals-retired` (root:root 0700, original
+regular files root:root 0600 and single link, no mounts or symlinks).
+Under the existing independently authorized administrator/approval lock
+and external writer fence, move only exact grants already proven released;
+retain previous audit reports and original hashes, refuse collisions and
+synchronize both directories. If original grants were previously archived
+elsewhere, the administrator must place exact verified copies in this
+protected archive without modifying historical contents or creating any
+active grant. The daemon never creates or writes the archive. Missing or
+ambiguous original evidence is a HOLD, not permission to reconstruct it.
+
+Historical status validates stable Project/STATE inode and backing identity
+and pinned compiler generation/manifest against those original bytes.
+Boot ID and mount ID may differ across reboot; same-boot mount substitution
+is refused. If stable backing cannot be established, HOLD. No historical
+grant participates in capabilities, opening, jobs, operation-status or
+mutation authorization. A successor opening still needs its independently
+approved current grant.
