@@ -47,37 +47,88 @@ assert control.project.is_inside_home()
 if request['method']=='capabilities':
     result=control.systemd_transport.shared_compilation(
         'capabilities',project_root=control.project.path)
-elif request['method'] in ('producer_open','producer_abandon','abandoned_preflight'):
-    from types import SimpleNamespace
+elif request['method'].startswith('producer_'):
+    import hashlib, platform
+    from unittest.mock import patch
+    from zog.image_build.engine import ImageBuild, read_selection
     from zog.image_build.configuration import configured_runner
-    from zog.image_build import cleanup, shared_compilation as producer
-    from zog.image_build.engine import ImageBuild
+    from zog.image_build import cleanup, ImageBuildError
+    from zog.image_build.shared_compilation import opening_binding
+    from zog.image_build.metadata import load_packages, order
     assert Path(cleanup.__file__).resolve().is_relative_to(Path(sys.prefix))
-    runner=configured_runner(Path(request['kwargs']['config']),control.project.state_dir)
-    builder=SimpleNamespace(state=control.project.state_dir,runner=runner)
-    if request['method']=='abandoned_preflight':
-        with ImageBuild.locked(builder):
-            if request['kwargs'].get('interrupt'):
-                # Inject only a local deletion failure, after real proof and
-                # durable intent, then retry with the unmodified cleanup path.
-                def cut(_path):raise OSError("fixture cut before local discard")
-                cleanup.discard_staging=cut
-            result=cleanup.abandoned_workspaces(builder,apply=True,locked=True)
+    project=Path(request['project'])
+    state=project/'state'
+    recipes=project/'package'
+    config=project/'reclamation-controller.json'
+    method=request['method']
+    args=request['args']
+    if method=='producer_setup':
+        recipes.mkdir()
+        pins=dict(schema=1,date='2026-10-01',packages={})
+        for name in ('alpha','beta'):
+            directory=recipes/name; directory.mkdir()
+            payload=name.encode()
+            (directory/'payload.txt').write_bytes(payload)
+            sources=[dict(url='recipe:payload.txt',sha256=hashlib.sha256(payload).hexdigest(),
+                          destination='payload.txt',archive=False)]
+            for leaf,value in {
+                'sources.py':sources,
+                'dependencies.py':dict(build=[],runtime=['alpha'] if name=='beta' else []),
+                'build.py':dict(build=[['/usr/bin/reclaim-fixture',name,'build']],
+                                install=[['/usr/bin/reclaim-fixture',name,'install']]),
+                'produce-manifest.py':['usr/share/'+name],
+            }.items(): (directory/leaf).write_text(repr(value))
+            pins['packages'][name]={'sources':sources}
+        (recipes/'commit-pin.py').write_text(repr(pins))
+        config.write_text(json.dumps(dict(project_root=str(project),socket_path=request['socket'],
+            startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
+            wait_timeout_seconds=45,transport_timeout_seconds=45,
+            resource_limits={'thread-count-maximum':32,'memory-maximum-bytes':128*1024*1024})))
+        base=ImageBuild(package_dir=recipes,state_dir=state)
+        result={}
+        for name in ('good','bad'):
+            selection=base._publish(project/('producer-'+name),
+                dict(schema=2,kind='image',architecture=platform.machine(),fixture=name),'image',{})
+            result[name]=str(selection.root.parent)
     else:
-        opening=request['kwargs']['opening']
-        attempt=builder.state/'image-build/attempts'/opening['attempt_id']
-        if request['method']=='producer_open':
-            root=Path(opening['compiler_root'])
-            selection=SimpleNamespace(root=root,generation=opening['compiler_generation'],
-                manifest=json.loads((root.parent/'manifest.json').read_text()))
-            builder._pipeline_record=dict(pipeline_id=opening['pipeline_id'],shared_open_plan=opening)
-            builder.integrity_policy=opening['integrity_policy']
-            with ImageBuild.locked(builder):
-                producer.SharedCompilation(builder,attempt,selection,opening['package_order'])
-            result=True
-        else:
-            with ImageBuild.locked(builder):producer.abandon(builder,attempt)
-            result=json.loads((attempt/'shared-compilation/release.json').read_text())['receipt']
+        b=ImageBuild(package_dir=recipes,state_dir=state,runner=configured_runner(config,state),
+                     integrity_policy='development',compilation_environment='shared')
+        if method=='producer_plan':
+            directory,targets,pipeline,attempt=args
+            sel=read_selection(directory,integrity_policy='development')
+            result=dict(operation='open',**opening_binding(sel,'development',
+                 order(load_packages(recipes),targets),pipeline,attempt))
+        elif method=='producer_run':
+            opening,targets=args
+            sel=read_selection(Path(opening['compiler_root']).parent,integrity_policy='development')
+            record=b.prepare_pipeline('image',sel,targets=targets,shared_open_plan=opening)
+            assert record['pipeline_id']==opening['pipeline_id']
+            error=None
+            try: b.resume(record['pipeline_id'])
+            except Exception as exc: error=str(exc)
+            assert error is not None
+            result=b.release_pipeline(record['pipeline_id'])
+            assert result['status']=='released'
+            result['failure']=error
+        elif method=='producer_preflight':
+            opening,targets,interruption=args
+            sel=read_selection(Path(opening['compiler_root']).parent,integrity_policy='development')
+            if interruption:
+                original=cleanup.discard_staging
+                def cut(path):
+                    if path==Path(interruption):raise OSError('fixture interrupted existing discard')
+                    return original(path)
+                with patch.object(cleanup,'discard_staging',cut):
+                    try:b.prepare_pipeline('image',sel,targets=targets,shared_open_plan=opening)
+                    except ImageBuildError as exc:
+                        assert 'fixture interrupted existing discard' in str(exc),str(exc)
+                        result={'interrupted':True}
+                    else: raise AssertionError('missing cleanup interruption')
+            else:
+                result=b.prepare_pipeline('image',sel,targets=targets,shared_open_plan=opening)
+        elif method=='producer_repeat':
+            result=cleanup.abandoned_workspaces(b,apply=True)
+        else: raise AssertionError(method)
 else:
     result=getattr(control,request['method'])(*request['args'],**request['kwargs'])
 print(json.dumps(result,sort_keys=True))
@@ -286,60 +337,93 @@ def main():
                 for n in ("jobs","shared-jobs"):(f.path/(n+".hidden")).rename(f.path/n)
             assert client("shared_reclamation_status",f.rid)==proof
             print("INSTALLED_RETIRED_GRANT_RECLAMATION_PASS",flush=True)
-            # A second opening is abandoned before any Root import or job.
-            # Construct the exact retained producer checkpoint shape, then
-            # exercise the actual PR58 abandoned-workspace preflight.
-            pipeline="c"*32; attempt="image-"+"d"*32
-            rid=s.digest(dict(pipeline=pipeline,attempt=attempt,contract=s.CONTRACT))[:32]
-            opening=dict(f.open,pipeline_id=pipeline,attempt_id=attempt,root_id=rid)
-            grant2=dict(grant,selection=opening)
-            live=approvals/e.SharedExecution._grant_name(f.project,rid)
+            # Full real producer lifecycle: no hand-written pipeline or release checkpoint.
+            code=f.project/"reclaim-fixture.c"
+            code.write_text("""#include <stdio.h>
+#include <sys/stat.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc != 3) return 99;
+  if (!strcmp(argv[1],"beta")) {
+    if (access("/usr/share/alpha",R_OK)) return 91;
+    FILE *p=fopen("/image-build/output/partial","w"); if (!p) return 92;
+    fputs("partial",p); fclose(p); return 7;
+  }
+  if (!strcmp(argv[2],"build")) return 0;
+  mkdir("/image-build/output/usr",0755);
+  mkdir("/image-build/output/usr/share",0755);
+  FILE *p=fopen("/image-build/output/usr/share/alpha","w");
+  if (!p) return 93;
+  fputs("alpha",p); fclose(p); return 0;
+}
+""")
+            good=f.project/"producer-good"
+            (good/"usr/bin").mkdir(parents=True)
+            subprocess.run(["gcc","-static","-O2",str(code),"-o",str(good/"usr/bin/reclaim-fixture")],
+                           check=True,timeout=60)
+            bad=f.project/"producer-bad"
+            shutil.copytree(good,bad)
+            (bad/"image-build/foreign").mkdir(parents=True)
+            own_tree(good,uid,gid);own_tree(bad,uid,gid)
+            dirs=client("producer_setup")
+            def authorize_fixture(opening):
+                path=approvals/e.SharedExecution._grant_name(f.project,opening["root_id"])
+                source=Path(opening["compiler_root"])
+                g=dict(schema="zog-shared-execution-selection-v1",project=str(f.project),
+                    peer=[uid,gid],selection=opening,project_backing=e.backing_identity(f.project,(uid,gid)),
+                    state_backing=e.backing_identity(f.project/"state",(uid,gid)),
+                    generation_inode=s.inode(source.stat()))
+                fixture.save(path,g);path.chmod(0o600)
+                return path
             base=f.project/"state/image-build"
-            attempt_path=base/"attempts"/attempt
-            evidence=attempt_path/"shared-compilation"
-            client_config=f.project/"controller-fixture.json"
-            fixture.save(client_config,dict(project_root=str(f.project),socket_path=str(socket),
-                startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
-                wait_timeout_seconds=0,transport_timeout_seconds=30,
-                resource_limits={"thread-count-maximum":32,"memory-maximum-bytes":128*1024*1024}))
-            os.chown(client_config,uid,gid)
-            fixture.save(live,grant2);live.chmod(0o600)
-            # A disposable substituted compiler directory makes the actual
-            # daemon refuse this opening before a root record is created.
-            held=f.source.with_name("fixture-original-root")
-            f.source.rename(held);f.source.mkdir();os.chown(f.source,uid,gid)
-            try:
-                rejected=client("producer_open",opening=opening,config=str(client_config),check=False)
-            finally:
-                f.source.rmdir();held.rename(f.source)
-            assert rejected.returncode!=0 and (evidence/"open.json").is_file(),rejected.stderr
-            assert "receipt" not in json.loads((evidence/"open.json").read_text())
-            assert not (store/hashlib.sha256(str(f.project).encode()).hexdigest()/rid).exists()
-            release=client("producer_abandon",opening=opening,config=str(client_config))
-            assert release["state"]=="released",release
-            live.rename(retired/live.name)
-            fixture.save(attempt_path/"status.json",dict(status="released",pipeline_id=pipeline))
-            fixture.write(attempt_path/"composed/disposable","partial")
-            policy=dict(compilation_environment="shared",controller=dict(project_root=str(f.project),socket_path=str(socket)))
-            fixture.save(base/"pipelines"/pipeline/"pipeline.json",dict(schema=1,pipeline_id=pipeline,
-                attempts=dict(image=attempt),status="released",released=True,selection=str(f.source.parent),policy=policy))
-            own_tree(base/"pipelines",uid,gid)
-            own_tree(attempt_path,uid,gid)
-            # A distinct fresh opening is independently selected before cleanup;
-            # its grant may not authorize any previous opening or mutation.
-            newer=dict(opening,pipeline_id="e"*32,attempt_id="image-"+"f"*32)
-            newer["root_id"]=s.digest(dict(pipeline=newer["pipeline_id"],attempt=newer["attempt_id"],contract=s.CONTRACT))[:32]
-            new_live=approvals/e.SharedExecution._grant_name(f.project,newer["root_id"])
-            fixture.save(new_live,dict(grant,selection=newer));new_live.chmod(0o600)
+            old=[]
+            for label,targets,pipeline,attempt in (
+                ("bad",["alpha"],"c"*32,"image-"+"d"*32),
+                ("good",["beta"],"e"*32,"image-"+"f"*32)):
+                selection=client("producer_plan",dirs[label],targets,pipeline,attempt)
+                live=authorize_fixture(selection)
+                outcome=client("producer_run",selection,targets)
+                assert outcome["attempts"]["image"]==attempt
+                rid=selection["root_id"]
+                path=store/hashlib.sha256(str(f.project).encode()).hexdigest()/rid
+                attempt_path=base/"attempts"/attempt
+                proof=client("shared_reclamation_status",rid)
+                record=(path/"record.json").read_bytes()
+                open_checkpoint=json.loads((attempt_path/"shared-compilation/open.json").read_text())
+                assert proof["cleanup_verified"] and proof["footprint_absent"]
+                if label=="bad":
+                    assert "receipt" not in open_checkpoint and not proof["jobs"] and not proof["prefix"]
+                else:
+                    assert "status 7" in outcome["failure"],outcome
+                    assert "receipt" in open_checkpoint and len(proof["prefix"])==1 and len(proof["jobs"])==3
+                    assert (attempt_path/"packages/alpha/result.json").is_file()
+                    assert (attempt_path/"packages/beta/output/partial").read_text()=="partial"
+                original=live.read_bytes();live.rename(retired/live.name)
+                old.append((selection,path,attempt_path,retired/live.name,original,record))
+            # New independently selected root, distinct from both historical roots.
+            selection=client("producer_plan",dirs["good"],["alpha"],"1"*32,"image-"+"2"*32)
+            fresh=authorize_fixture(selection)
             assert client("capabilities")==CAPABILITIES
-            cut=client("abandoned_preflight",config=str(client_config),interrupt=True,check=False)
-            assert cut.returncode!=0 and "fixture cut before local discard" in cut.stderr,cut.stderr
-            assert json.loads((attempt_path/"abandoned-cleanup.json").read_text())["phase"]=="removing"
-            report=client("abandoned_preflight",config=str(client_config))
-            assert not report["blocked"] and str(attempt_path/"composed") in report["removed"],report
-            assert client("abandoned_preflight",config=str(client_config))["removed"]==[]
-            assert (evidence/"open.json").is_file() and (evidence/"release.json").is_file()
-            print("INSTALLED_IMAGE_BUILD_ABANDONED_PREFLIGHT_PASS",flush=True)
+            assert all(not (approvals/x[3].name).exists() for x in old)
+            interrupted=old[1][2]/"packages/beta/source"
+            assert client("producer_preflight",selection,["alpha"],str(interrupted))=={"interrupted":True}
+            assert json.loads((old[1][2]/"abandoned-cleanup.json").read_text())["phase"]=="removing"
+            assert not (base/"pipelines"/selection["pipeline_id"]).exists()
+            done=client("producer_preflight",selection,["alpha"],None)
+            assert done["status"]=="prepared"
+            assert client("producer_repeat")["removed"]==[]
+            for opening,path,attempt_path,archived,grant_bytes,record in old:
+                assert archived.read_bytes()==grant_bytes and (path/"record.json").read_bytes()==record
+                assert json.loads((attempt_path/"abandoned-cleanup.json").read_text())["phase"]=="complete"
+                assert client("shared_reclamation_status",opening["root_id"])["cleanup_verified"]
+                assert client("shared_call",opening,s.digest(opening),check=False).returncode!=0
+            assert not interrupted.exists()
+            assert not (old[1][2]/"packages/beta/output").exists()
+            assert (old[1][2]/"packages/alpha/result.json").is_file()
+            assert (old[1][2]/"packages/alpha/output/usr/share/alpha").read_text()=="alpha"
+            fresh.unlink()
+            print("INSTALLED_IMAGE_BUILD_REAL_ABANDONED_PREFLIGHT_PASS",flush=True)
             assert fixture.rows(f.source,True)==f.original
             print("INSTALLED_ENABLED_SHARED_PIPELINE_PASS",json.dumps(dict(peer=[uid,gid],jobs=2,
                   import_io=info["import_io"],integrations=info["integrations"],
