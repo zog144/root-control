@@ -369,10 +369,11 @@ class SharedStore:
     competing registrations; quiet must check *all* jobs under this root and
     actual service/slice/cgroup absence, with authoritative success for integrate.
     """
-    def __init__(self, directory, *, authorize, workspace_admit, quiet, backing_for=None, selection_for=None):
+    def __init__(self, directory, *, authorize, workspace_admit, quiet, backing_for=None, selection_for=None, terminal_custody=None):
         self.directory = Path(directory)
         self.backing_for = backing_for
         self.selection_for = selection_for
+        self.terminal_custody = terminal_custody
         self.authorize, self.workspace_admit, self.quiet = authorize, workspace_admit, quiet
         need(all(callable(x) for x in (authorize, workspace_admit, quiet)),
              "trusted shared adapter required")
@@ -525,21 +526,30 @@ class SharedStore:
         out=dict(root_id=root_id,state="unresolved",footprint_absent=False)
         with self._locked(project,root_id,readonly=True) as path:
             if not path.exists():
+                if self.selection_for is not None:self.selection_for(project,peer,root_id)
                 # Storage-only absence is not a daemon-wide job/prune proof.
                 out.update(state="absent",footprint_absent=False)
                 return out
             p=path/"record.json"
-            if not p.exists():return out
+            if not p.exists():
+                if self.selection_for is not None:self.selection_for(project,peer,root_id)
+                return out
             record=self._read_record(path,barrier=True)
             need(record["peer"]==list(peer) and record["project_identity"]==project_identity
                  and record["project_root"]==str(project) and record["binding"]["root_id"]==root_id,
                  "shared root owner differs")
-            need(self.authorize(project,record["binding"],peer) is True,"shared selection not authorized")
+            if record["state"]=="released":
+                self._terminal_release(project,path,record)
+                check=self.terminal_custody or self.authorize
+                need(check(project,record["binding"],peer) is True,"historical shared custody unproven")
+            else:
+                need(self.authorize(project,record["binding"],peer) is True,"shared selection not authorized")
             out.update(state=record["state"],pending=record["pending"]["id"] if record["pending"] else None,
                 prefix=record["prefix"],import_io=record["io"],integrations=record["integrations"])
             if record["state"]=="released":
-                out["footprint_absent"]=(all(token(path/n) is None for n in ("root","delta"))
-                    and self.quiet(record["binding"],record["workspace"],False) is True)
+                need(self.quiet(record["binding"],record["workspace"],False) is True,
+                     "historical shared cleanup unproven")
+                out["footprint_absent"]=True
             return out
 
     @staticmethod
@@ -558,9 +568,10 @@ class SharedStore:
         self._save(path, record)
         return receipt
 
-    def _open(self, project, path, request, key, peer, backing, project_identity):
+    @staticmethod
+    def _opening_binding(project, request):
         fields(request, "operation contract pipeline_id attempt_id root_id compiler_generation compiler_root compiler_manifest_identity integrity_policy package_order")
-        need(request["contract"] == CONTRACT and request["integrity_policy"] in POLICIES,
+        need(request["operation"]=="open" and request["contract"] == CONTRACT and request["integrity_policy"] in POLICIES,
              "unsupported shared contract/policy")
         hex_id(request["pipeline_id"],32)
         need(type(request["attempt_id"]) is str and re.fullmatch(r"image-[0-9a-f]{32}",request["attempt_id"]),
@@ -575,6 +586,63 @@ class SharedStore:
         hex_id(request["compiler_manifest_identity"])
         source = project/"state/image-build/generations"/generation/"root"
         need(request["compiler_root"] == str(source), "compiler is not exact Project generation")
+
+    def _terminal_release(self,project,path,record):
+        """Verify the durable release, never infer it from a missing grant."""
+        binding=record["binding"]
+        self._opening_binding(project,binding)
+        need(record["state"]=="released" and record["pending"] is None,
+             "historical release unresolved")
+        no_mounts(path)
+        need(all(token(path/n) is None for n in ("root","delta")),
+             "historical execution tree retained")
+        receipts=record["receipts"]
+        prefix=record["prefix"]
+        integrations=record["integrations"]
+        need(type(prefix) is list and type(integrations) is list and len(prefix)==len(integrations)
+             and [i["package"] for i in prefix]==binding["package_order"][:len(prefix)],
+             "historical integration prefix differs")
+        for item,event in zip(prefix,integrations):
+            fields(item,"package result integration")
+            hex_id(item["result"]);hex_id(event["request_id"])
+            receipt=self._value(record,event["request_id"],"integrated")
+            need(event["package"]==item["package"] and receipts.get(event["request_id"])==receipt
+                 and item["integration"]==digest(receipt),"historical integration receipt differs")
+        w=record["workspace"]
+        if w is not None:
+            req=w["request"]
+            fields(req,"operation root_id package source output preparation_identity prefix")
+            package=project/"state/image-build/attempts"/binding["attempt_id"]/"packages"/req["package"]
+            need(req["operation"]=="workspace-open" and req["root_id"]==binding["root_id"]
+                 and len(prefix)<len(binding["package_order"])
+                 and req["package"]==binding["package_order"][len(prefix)] and req["prefix"]==prefix
+                 and req["source"]==str(package/"source") and req["output"]==str(package/"output")
+                 and w["id"]==digest(req),"historical workspace binding differs")
+            key=digest(dict(operation="workspace-release",root_id=binding["root_id"],
+                            package=req["package"],workspace_request=w["id"]))
+            receipt=self._value(record,key,"released")
+            need(w["released"]==digest(receipt) and receipts.get(key)==receipt
+                 and receipts.get(w["id"])==self._value(record,w["id"],"ready"),
+                 "historical workspace release missing")
+        opened=digest(binding)
+        if record["io"] is not None or prefix or w is not None:
+            need(receipts.get(opened)==self._value(record,opened,"ready"),
+                 "historical opening receipt missing")
+        else:
+            need(opened not in receipts,"contradictory opening receipt")
+        base=dict(operation="release",root_id=binding["root_id"])
+        candidates=[dict(base,reason="abandoned"),dict(base,reason="complete",prefix=prefix)]
+        matches=[req for req in candidates if receipts.get(digest(req))==
+                 self._value(record,digest(req),"released")]
+        need(len(matches)==1,"exact durable release receipt missing or contradictory")
+        if matches[0]["reason"]=="complete":
+            need(w is None and [i["package"] for i in prefix]==binding["package_order"],
+                 "historical completed release prefix differs")
+
+    def _open(self, project, path, request, key, peer, backing, project_identity):
+        self._opening_binding(project,request)
+        generation=request["compiler_generation"]
+        source=Path(request["compiler_root"])
         need(not path.is_relative_to(project) and not project.is_relative_to(path),
              "shared store overlaps Project")
         need(self.authorize(project, request, peer) is True, "shared selection not authorized")
