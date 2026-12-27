@@ -47,6 +47,10 @@ assert control.project.is_inside_home()
 if request['method']=='capabilities':
     result=control.systemd_transport.shared_compilation(
         'capabilities',project_root=control.project.path)
+elif request['method']=='protected_old_replay':
+    opening=request['args'][0]
+    result=control.systemd_transport.shared_compilation('call',project_root=control.project.path,
+        request=opening,request_id=request['args'][1])
 elif request['method'].startswith('producer_'):
     import hashlib, platform
     from unittest.mock import patch
@@ -417,7 +421,11 @@ int main(int argc, char **argv) {
                 assert archived.read_bytes()==grant_bytes and (path/"record.json").read_bytes()==record
                 assert json.loads((attempt_path/"abandoned-cleanup.json").read_text())["phase"]=="complete"
                 assert client("shared_reclamation_status",opening["root_id"])["cleanup_verified"]
-                assert client("shared_call",opening,s.digest(opening),check=False).returncode!=0
+                # A prior accepted local open may return its exact cached receipt
+                # when a different current grant enables capability. It may not
+                # authorize a new RPC; test the actual privileged boundary.
+                assert client("protected_old_replay",opening,s.digest(opening),check=False).returncode!=0
+                assert not (path/"root").exists() and (path/"record.json").read_bytes()==record
             assert not interrupted.exists()
             assert not (old[1][2]/"packages/beta/output").exists()
             assert (old[1][2]/"packages/alpha/result.json").is_file()
