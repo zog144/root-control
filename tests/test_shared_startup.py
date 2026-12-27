@@ -209,3 +209,28 @@ def test_terminal_status_retired_grant_and_reboot(make,monkeypatch):
     with pytest.raises(SystemdBackendError,match="historical Project or STATE"):inspect()
     old.write_bytes(original)
     assert inspect()==proof
+    # A terminal cleanup proof does not consume or need the old compiler.
+    # This is a disposable fixture, not a generation reclamation feature.
+    f.source.rename(f.source.with_name("fixture-hidden-root"))
+    assert inspect()==proof
+
+
+def test_active_root_never_uses_archived_approval(make):
+    f=make();execution=fixture.execution_grant(f)
+    def rpc(op,**kw):
+        req=dict(operation=op,project_root=str(f.project),shared_contract=s.CONTRACT,**kw)
+        with execution.guard(req):return execution.dispatch(req,peer=(0,0))
+    def call(req):
+        return rpc("shared_compilation_call",request=req,request_id=s.digest(req))
+    call(f.open)
+    live=next(execution.approvals.glob("*.json"))
+    execution.retired_approvals.mkdir(mode=0o700)
+    old=execution.retired_approvals/live.name
+    live.rename(old)
+    before=(f.path/"record.json").read_bytes()
+    with pytest.raises(OSError):rpc("shared_compilation_root_status",root_id=f.rid)
+    with pytest.raises(OSError):call(dict(operation="release",root_id=f.rid,reason="abandoned"))
+    assert (f.path/"record.json").read_bytes()==before and f.root.is_dir()
+    # Dispose of the fixture by restoring its independently selected live grant.
+    old.rename(live)
+    assert call(dict(operation="release",root_id=f.rid,reason="abandoned"))["state"]=="released"
