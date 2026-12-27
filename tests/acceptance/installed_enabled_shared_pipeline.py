@@ -77,7 +77,8 @@ def main():
     journal = Path("/var/lib/zog/journal-barriers")
     broker = Path("/run/zog-journal-broker")
     helper = Path("/usr/libexec/zog/journal-wait")
-    fixed = (config, store, approvals, journal, broker, helper)
+    retired = approvals.with_name(approvals.name+"-retired")
+    fixed = (config, store, approvals, retired, journal, broker, helper)
     assert all(not p.exists() and not p.is_symlink() for p in fixed)
     assert not Path("/run/zog/root-control.sock").exists()
     with tempfile.TemporaryDirectory(dir=account.pw_dir, prefix="zog-installed-shared-") as home, \
@@ -233,6 +234,19 @@ def main():
             proof=client("shared_reclamation_status",f.rid)
             assert proof["cleanup_verified"] and proof["footprint_absent"] and not f.root.exists()
             assert all(j["resources_released"] for j in proof["jobs"]) and len(proof["jobs"])==2
+            # Retire the original grant without altering its bytes. Actual selected
+            # nonroot Box reclamation must still consume the same terminal proof.
+            retired.mkdir(mode=0o700)
+            original_grant=grant_path.read_bytes()
+            original_record=(f.path/"record.json").read_bytes()
+            grant_path.rename(retired/grant_path.name)
+            assert client("shared_reclamation_status",f.rid)==proof
+            assert client("shared_reclamation_status",f.rid)==proof
+            assert (retired/grant_path.name).read_bytes()==original_grant
+            assert (f.path/"record.json").read_bytes()==original_record
+            assert client("capabilities",check=False).returncode!=0
+            assert client("shared_call",f.open,s.digest(f.open),check=False).returncode!=0
+            print("INSTALLED_RETIRED_GRANT_RECLAMATION_PASS",flush=True)
             assert fixture.rows(f.source,True)==f.original
             print("INSTALLED_ENABLED_SHARED_PIPELINE_PASS",json.dumps(dict(peer=[uid,gid],jobs=2,
                   import_io=info["import_io"],integrations=info["integrations"],
