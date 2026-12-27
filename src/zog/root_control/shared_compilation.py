@@ -540,8 +540,10 @@ class SharedStore:
                  "shared root owner differs")
             if record["state"]=="released":
                 self._terminal_release(project,path,record)
-                check=self.terminal_custody or self.authorize
-                need(check(project,record["binding"],peer) is True,"historical shared custody unproven")
+                if self.terminal_custody is not None:
+                    need(self.terminal_custody(project,record,peer) is True,"historical shared custody unproven")
+                else:
+                    need(self.authorize(project,record["binding"],peer) is True,"shared selection not authorized")
             else:
                 need(self.authorize(project,record["binding"],peer) is True,"shared selection not authorized")
             out.update(state=record["state"],pending=record["pending"]["id"] if record["pending"] else None,
@@ -634,7 +636,8 @@ class SharedStore:
         candidates=[dict(base,reason="abandoned"),dict(base,reason="complete",prefix=prefix)]
         matches=[req for req in candidates if receipts.get(digest(req))==
                  self._value(record,digest(req),"released")]
-        need(len(matches)==1,"exact durable release receipt missing or contradictory")
+        need(len(matches)==1 and sum(digest(req) in receipts for req in candidates)==1,
+             "exact durable release receipt missing or contradictory")
         if matches[0]["reason"]=="complete":
             need(w is None and [i["package"] for i in prefix]==binding["package_order"],
                  "historical completed release prefix differs")
