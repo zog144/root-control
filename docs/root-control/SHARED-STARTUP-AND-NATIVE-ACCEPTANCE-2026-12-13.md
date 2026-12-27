@@ -236,7 +236,9 @@ active grant. The daemon never creates or writes the archive. Missing or
 ambiguous original evidence is a HOLD, not permission to reconstruct it.
 
 Historical status validates stable Project/STATE inode and backing identity
-and pinned compiler generation/manifest against those original bytes.
+against those original bytes, which also bind the exact historical compiler
+identity and manifest. No historical compiler filesystem read or content
+verification is needed for terminal status (this is not compiler admission).
 Boot ID and mount ID may differ across reboot; same-boot mount substitution
 is refused. If stable backing cannot be established, HOLD. No historical
 grant participates in capabilities, opening, jobs, operation-status or
