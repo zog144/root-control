@@ -181,6 +181,14 @@ def test_terminal_status_retired_grant_and_reboot(make,monkeypatch):
     # Model a reboot without altering the historical grant or release bytes.
     old_boot=e.boot_id()
     monkeypatch.setattr(e,"boot_id",lambda:"f"*32 if old_boot!="f"*32 else "e"*32)
+    newer=dict(f.open,pipeline_id="e"*32,attempt_id="image-"+"f"*32)
+    newer["root_id"]=s.digest(dict(pipeline=newer["pipeline_id"],attempt=newer["attempt_id"],contract=s.CONTRACT))[:32]
+    fresh=execution.approvals/e.SharedExecution._grant_name(f.project,newer["root_id"])
+    selected=dict(json.loads(original),selection=newer,
+        project_backing=e.backing_identity(f.project,(0,0)),
+        state_backing=e.backing_identity(f.project/"state",(0,0)))
+    fixture.save(fresh,selected);fresh.chmod(0o600)
+    assert execution.grant(f.project,(0,0),newer["root_id"])==selected
     assert inspect()==proof and inspect()==proof
     assert old.read_bytes()==original and recordpath.read_bytes()==raw
     with pytest.raises(OSError):call(release)
