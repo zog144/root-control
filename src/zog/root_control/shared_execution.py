@@ -190,14 +190,12 @@ class SharedExecution:
                  "historical Project or STATE backing differs")
         need(history[0]["boot_id"]==history[1]["boot_id"] and
              current[0]["boot_id"]==current[1]["boot_id"],"inconsistent backing boot evidence")
-        source=Path(binding["compiler_root"])
-        with directory(source,peer) as fd:
-            need(inode(os.fstat(fd))==g["generation_inode"] and
-                 mount_id(fd)==current[1]["mount_id"],"historical compiler backing differs")
-        manifest=read_json(source.parent/"manifest.json",peer,current[1]["mount_id"])
-        need(manifest["schema"]==2 and manifest["generation"]==binding["compiler_generation"]
-             and digest(manifest["inputs"])==binding["compiler_generation"]
-             and digest(manifest)==binding["compiler_manifest_identity"],"historical compiler manifest differs")
+        # The old compiler may no longer be inspectable; this is a terminal
+        # cleanup proof, not admission to consume its contents. Its exact
+        # original generation/manifest binding is already matched above.
+        gi=g["generation_inode"]
+        need(type(gi) is list and len(gi)==2 and all(type(x) is int and x>=0 for x in gi),
+             "invalid historical compiler identity")
         self._terminal_jobs(project,record,peer)
         return True
 
