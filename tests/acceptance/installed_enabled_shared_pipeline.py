@@ -215,8 +215,24 @@ def main():
                 str(Path(s.__file__).parent / "native/journal-wait.c"), "-o", str(helper)],
                 check=True, timeout=60)
             helper.chmod(0o555)
-            daemon = subprocess.Popen([sys.executable, "-I", "-B", "-m",
-                "zog.root_control.daemon"], cwd="/", env=dict(env,
+            # This independent hosted regression models ONLY the observed boot
+            # epoch used in grant backing verification. All protected records,
+            # actual daemon, socket peer, PID1, finite jobs and cleanup are real.
+            # Kernel reboot is not performed; the production startup lane on
+            # PR70 itself uses the unmodified actual kernel boot observation.
+            observed_boot=runtime/"fixture-boot"
+            original_boot=e.boot_id()
+            observed_boot.write_text(original_boot)
+            observed_boot.chmod(0o600)
+            e.boot_id=lambda:observed_boot.read_text()
+            boot_driver=(
+                "import runpy,sys;from pathlib import Path;"
+                "from zog.root_control import shared_execution as e;"
+                "p=Path(sys.argv[1]);e.boot_id=lambda:p.read_text();"
+                "sys.argv=['root-control'];runpy.run_module('zog.root_control.daemon',run_name='__main__')"
+            )
+            daemon = subprocess.Popen([sys.executable, "-I", "-B", "-c",
+                boot_driver,str(observed_boot)], cwd="/", env=dict(env,
                     ROOT_CONTROL_SOCKET=str(socket), ROOT_CONTROL_SOCKET_GID=str(gid),
                     ROOT_CONTROL_JOURNAL_BARRIER="1"), stdin=subprocess.DEVNULL)
             deadline = time.monotonic() + 10
@@ -405,9 +421,15 @@ int main(int argc, char **argv) {
                     assert (attempt_path/"packages/beta/output/partial").read_text()=="partial"
                 original=live.read_bytes();live.rename(retired/live.name)
                 old.append((selection,path,attempt_path,retired/live.name,original,record))
+            # Model post-reboot observation while preserving old grant bytes.
+            # Publish a current-epoch opening only after prior roots released.
+            observed_boot.write_text("f"*32 if original_boot!="f"*32 else "e"*32)
+            assert e.boot_id()!=original_boot
+            assert all(json.loads(x[4])["project_backing"]["boot_id"]==original_boot for x in old)
             # New independently selected root, distinct from both historical roots.
             selection=client("producer_plan",dirs["good"],["alpha"],"1"*32,"image-"+"2"*32)
             fresh=authorize_fixture(selection)
+            assert json.loads(fresh.read_bytes())["project_backing"]["boot_id"]==e.boot_id()
             assert client("capabilities")==CAPABILITIES
             assert all(not (approvals/x[3].name).exists() for x in old)
             interrupted=old[1][2]/"packages/beta/source"
@@ -431,7 +453,7 @@ int main(int argc, char **argv) {
             assert (old[1][2]/"packages/alpha/result.json").is_file()
             assert (old[1][2]/"packages/alpha/output/usr/share/alpha").read_text()=="alpha"
             fresh.unlink()
-            print("INSTALLED_IMAGE_BUILD_REAL_ABANDONED_PREFLIGHT_PASS",flush=True)
+            print("INSTALLED_IMAGE_BUILD_MODELED_REBOOT_REAL_ABANDONED_PREFLIGHT_PASS",flush=True)
             assert fixture.rows(f.source,True)==f.original
             print("INSTALLED_ENABLED_SHARED_PIPELINE_PASS",json.dumps(dict(peer=[uid,gid],jobs=2,
                   import_io=info["import_io"],integrations=info["integrations"],
