@@ -414,7 +414,7 @@ def main():
                 folder=recipes/name;folder.mkdir()
                 payload=b"local fixture source"
                 (folder/"payload.txt").write_bytes(payload)
-                sources=[dict(url="recipe:payload.txt",sha256=hashlib.sha256(payload).hexdigest(),
+                sources=[dict(url=(folder/"payload.txt").as_uri(),sha256=hashlib.sha256(payload).hexdigest(),
                               destination="payload.txt",archive=False)]
                 data={"sources.py":sources,"dependencies.py":dict(build=[],runtime=[] if name=="alpha" else ["alpha"]),
                       "build.py":dict(build=[["/usr/bin/reclaim-fixture",name,"build"]],
