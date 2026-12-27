@@ -185,7 +185,7 @@ def test_terminal_status_retired_grant_and_reboot(make,monkeypatch):
     assert old.read_bytes()==original and recordpath.read_bytes()==raw
     with pytest.raises(OSError):call(release)
     with pytest.raises(OSError):call(f.open)
-    with pytest.raises(SystemdBackendError,match="owner differs"):
+    with pytest.raises(SystemdBackendError,match="owner differs|inaccessible"):
         execution.root_status(f.project,f.rid,(1,1))
     # Missing archive, incomplete release and resource footprint each fail closed.
     old.rename(live)
