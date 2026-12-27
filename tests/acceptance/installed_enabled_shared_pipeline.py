@@ -47,6 +47,16 @@ assert control.project.is_inside_home()
 if request['method']=='capabilities':
     result=control.systemd_transport.shared_compilation(
         'capabilities',project_root=control.project.path)
+elif request['method']=='abandoned_preflight':
+    from types import SimpleNamespace
+    from zog.image_build.cleanup import abandoned_workspaces
+    assert Path(__import__('zog.image_build.cleanup',fromlist=['x']).__file__).resolve().is_relative_to(Path(sys.prefix))
+    config=dict(project_root=request['project'],socket_path=request['socket'])
+    execute=SimpleNamespace(control=control,configuration=lambda:config)
+    builder=SimpleNamespace(state=control.project.state_dir,runner=SimpleNamespace(execute=execute))
+    from zog.image_build.engine import ImageBuild
+    with ImageBuild.locked(builder):
+        result=abandoned_workspaces(builder,apply=True,locked=True)
 else:
     result=getattr(control,request['method'])(*request['args'],**request['kwargs'])
 print(json.dumps(result,sort_keys=True))
@@ -247,6 +257,38 @@ def main():
             assert client("capabilities",check=False).returncode!=0
             assert client("shared_call",f.open,s.digest(f.open),check=False).returncode!=0
             print("INSTALLED_RETIRED_GRANT_RECLAMATION_PASS",flush=True)
+            # A second opening is abandoned before any Root import or job.
+            # Construct the exact retained producer checkpoint shape, then
+            # exercise the actual PR58 abandoned-workspace preflight.
+            pipeline="c"*32; attempt="image-"+"d"*32
+            rid=s.digest(dict(pipeline=pipeline,attempt=attempt,contract=s.CONTRACT))[:32]
+            opening=dict(f.open,pipeline_id=pipeline,attempt_id=attempt,root_id=rid)
+            grant2=dict(grant,selection=opening)
+            live=approvals/e.SharedExecution._grant_name(f.project,rid)
+            fixture.save(live,grant2);live.chmod(0o600)
+            release=client("shared_abandon_open",opening,s.digest(opening))
+            assert release["state"]=="released",release
+            live.rename(retired/live.name)
+            base=f.project/"state/image-build"
+            attempt_path=base/"attempts"/attempt
+            evidence=attempt_path/"shared-compilation"
+            binding={k:v for k,v in opening.items() if k!="operation"}
+            req=dict(operation="release",root_id=rid,reason="abandoned")
+            fixture.save(evidence/"binding.json",binding)
+            fixture.save(evidence/"open.json",dict(schema=1,request=opening,request_id=s.digest(opening)))
+            fixture.save(evidence/"release.json",dict(schema=1,request=req,request_id=s.digest(req),receipt=release))
+            fixture.save(attempt_path/"status.json",dict(status="released",pipeline_id=pipeline))
+            fixture.write(attempt_path/"composed/disposable","partial")
+            policy=dict(compilation_environment="shared",controller=dict(project_root=str(f.project),socket_path=str(socket)))
+            fixture.save(base/"pipelines"/pipeline/"pipeline.json",dict(schema=1,pipeline_id=pipeline,
+                attempts=dict(image=attempt),status="released",released=True,selection=str(f.source.parent),policy=policy))
+            own_tree(base/"pipelines",uid,gid)
+            own_tree(attempt_path,uid,gid)
+            report=client("abandoned_preflight")
+            assert not report["blocked"] and str(attempt_path/"composed") in report["removed"],report
+            assert client("abandoned_preflight")["removed"]==[]
+            assert (evidence/"open.json").is_file() and (evidence/"release.json").is_file()
+            print("INSTALLED_IMAGE_BUILD_ABANDONED_PREFLIGHT_PASS",flush=True)
             assert fixture.rows(f.source,True)==f.original
             print("INSTALLED_ENABLED_SHARED_PIPELINE_PASS",json.dumps(dict(peer=[uid,gid],jobs=2,
                   import_io=info["import_io"],integrations=info["integrations"],
