@@ -164,8 +164,9 @@ class SharedExecution:
              "approved Project or STATE backing changed")
         return g
 
-    def terminal_custody(self,project,binding,peer):
+    def terminal_custody(self,project,record,peer):
         """Read original protected grant as history, never as execution authority."""
+        binding=record["binding"]
         name=self._grant_name(project,binding["root_id"])
         live=self.approvals/name
         archive=self.retired_approvals
@@ -197,10 +198,12 @@ class SharedExecution:
         need(manifest["schema"]==2 and manifest["generation"]==binding["compiler_generation"]
              and digest(manifest["inputs"])==binding["compiler_generation"]
              and digest(manifest)==binding["compiler_manifest_identity"],"historical compiler manifest differs")
-        self._terminal_jobs(project,binding,peer)
+        self._terminal_jobs(project,record,peer)
         return True
 
-    def _terminal_jobs(self,project,binding,peer):
+    def _terminal_jobs(self,project,record,peer):
+        binding=record["binding"]
+        successful=set()
         path=self._area(project)/binding["root_id"]
         for folder in ("shared-jobs","jobs"):
             parent=path/folder
@@ -213,7 +216,9 @@ class SharedExecution:
                 info=self._protected_metadata(p)
                 need(info["job_id"]==p.stem,"historical job identity differs")
                 if folder=="jobs":
-                    need(all(info[k]==v for k,v in self._job_names(project,p.stem).items()),
+                    need(info["execution_identity"]==dict(uid=peer[0],gid=peer[1])
+                         and info["request"]["build_root_id"]==binding["root_id"]
+                         and all(info[k]==v for k,v in self._job_names(project,p.stem).items()),
                          "historical job systemd identity differs")
                     need(self._side(path,p.stem).is_file(),"unbound historical job")
                     continue
@@ -223,12 +228,19 @@ class SharedExecution:
                      and info["workspace_id"]==key[:32] and type(rid) is str
                      and re.fullmatch(r"r1-[0-9a-f]+-[0-9a-f]{32}-[0-9a-f]{64}",rid)
                      and hashlib.sha256(rid.encode()).hexdigest()[:32]==p.stem
-                     and type(info.get("terminal")) is dict,"historical job binding differs")
+                     and record["receipts"].get(key)==self.store._value(record,key,"ready")
+                     and record["receipts"].get(digest(binding))==self.store._value(record,digest(binding),"ready")
+                     and type(info.get("terminal")) is dict and type(info["terminal"].get("success")) is bool,
+                     "historical job binding differs")
                 paths=info["workspace_paths"];fields(paths,"source output")
-                need(any(paths=={k:str(project/"state/image-build/attempts"/binding["attempt_id"]/
-                         "packages"/package/k) for k in ("source","output")}
-                         for package in binding["package_order"]),"foreign historical job workspace")
+                matches=[package for package in binding["package_order"]
+                         if paths=={k:str(project/"state/image-build/attempts"/binding["attempt_id"]/
+                         "packages"/package/k) for k in ("source","output")}]
+                need(len(matches)==1,"foreign historical job workspace")
                 self._cleaned_job(project,path,info)
+                if info["terminal"]["success"] is True:successful.add(matches[0])
+        need(all(item["package"] in successful for item in record["prefix"]),
+             "historical integrated package lacks terminal job evidence")
 
     def backing_for(self,project,peer,root_id):
         return self.grant(project,peer,root_id)["state_backing"]["mount_id"]
