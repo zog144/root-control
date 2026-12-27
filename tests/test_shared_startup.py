@@ -112,6 +112,10 @@ def test_unstarted_cancellation_actual_privileged_recovery(make,phase,monkeypatc
     assert status["cleanup_verified"] and status["footprint_absent"]
     assert status["jobs"][0]["resources_released"] is True
     assert rpc("shared_build_observe",**common)==obs
+    live=next(execution.approvals.glob("*.json"))
+    execution.retired_approvals.mkdir(mode=0o700)
+    live.rename(execution.retired_approvals/live.name)
+    assert rpc("shared_compilation_root_status",root_id=rid)==status
     assert rows_unchanged(f)
 
 
@@ -143,3 +147,65 @@ def test_reclaim_requires_released_tombstone_and_preserves_history(make):
     assert rows_unchanged(f)
     with pytest.raises(SystemdBackendError):
         rpc("shared_compilation_call",request=f.open,request_id=s.digest(f.open))
+
+
+def test_terminal_status_retired_grant_and_reboot(make,monkeypatch):
+    from zog.root_control import shared_execution as e
+    f=make();execution=fixture.execution_grant(f)
+    def rpc(op,**kw):
+        req=dict(operation=op,project_root=str(f.project),shared_contract=s.CONTRACT,**kw)
+        with execution.guard(req):return execution.dispatch(req,peer=(0,0))
+    def call(req):
+        return rpc("shared_compilation_call",request=req,request_id=s.digest(req))
+    def inspect():
+        return rpc("shared_compilation_root_status",root_id=f.rid)
+    live=next(execution.approvals.glob("*.json"))
+    original=live.read_bytes()
+    archive=execution.retired_approvals
+    archive.mkdir(mode=0o700)
+    old=archive/live.name
+    # A historical grant alone cannot establish release.
+    live.rename(old)
+    with pytest.raises(OSError):inspect()
+    with pytest.raises(OSError):call(f.open)
+    old.rename(live)
+    release=dict(operation="release",root_id=f.rid,reason="abandoned")
+    assert call(release)["state"]=="released"
+    recordpath=f.path/"record.json"
+    raw=recordpath.read_bytes()
+    assert s.digest(f.open) not in f.record()["receipts"]
+    proof=inspect()
+    assert proof["cleanup_verified"] and proof["jobs"]==[]
+    live.rename(old)
+    assert inspect()==proof
+    # Model a reboot without altering the historical grant or release bytes.
+    old_boot=e.boot_id()
+    monkeypatch.setattr(e,"boot_id",lambda:"f"*32 if old_boot!="f"*32 else "e"*32)
+    assert inspect()==proof and inspect()==proof
+    assert old.read_bytes()==original and recordpath.read_bytes()==raw
+    with pytest.raises(OSError):call(release)
+    with pytest.raises(OSError):call(f.open)
+    with pytest.raises(SystemdBackendError,match="owner differs"):
+        execution.root_status(f.project,f.rid,(1,1))
+    # Missing archive, incomplete release and resource footprint each fail closed.
+    old.rename(live)
+    with pytest.raises(SystemdBackendError,match="backing changed"):call(f.open)
+    assert inspect()==proof
+    live.rename(old)
+    old.unlink()
+    with pytest.raises(SystemdBackendError,match="historical shared grant"):inspect()
+    old.write_bytes(original);old.chmod(0o600)
+    for patch in ({"pending":{"id":"a"*64}},{"receipts":{}},
+                  {"project_identity":[0,0]}):
+        record=json.loads(raw);record.update(patch)
+        recordpath.write_text(json.dumps(record))
+        with pytest.raises(SystemdBackendError):inspect()
+        recordpath.write_bytes(raw)
+    (f.path/"root").mkdir()
+    with pytest.raises(SystemdBackendError,match="tree retained"):inspect()
+    (f.path/"root").rmdir()
+    grant=json.loads(original);grant["state_backing"]["inode"]=[0,0]
+    old.write_text(json.dumps(grant))
+    with pytest.raises(SystemdBackendError,match="historical Project or STATE"):inspect()
+    old.write_bytes(original)
+    assert inspect()==proof
