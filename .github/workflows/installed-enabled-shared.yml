@@ -1,15 +1,19 @@
-name: Installed empty reserved mount-point pipeline
+name: Installed shared root lifecycle and retired-grant reclamation
 on:
   push:
-    branches: [regular/empty-reserved-mountpoints-20261224]
+    branches: [regular/empty-reserved-mountpoints-20261224, regular/terminal-root-status-20261227]
     paths:
       - 'src/zog/root_control/shared_compilation.py'
+      - 'src/zog/root_control/shared_execution.py'
+      - 'tests/test_shared_startup.py'
       - 'tests/test_shared_compilation.py'
       - 'tests/acceptance/installed_enabled_shared_pipeline.py'
       - '.github/workflows/installed-enabled-shared.yml'
   pull_request:
     paths:
       - 'src/zog/root_control/shared_compilation.py'
+      - 'src/zog/root_control/shared_execution.py'
+      - 'tests/test_shared_startup.py'
       - 'tests/test_shared_compilation.py'
       - 'tests/acceptance/installed_enabled_shared_pipeline.py'
       - '.github/workflows/installed-enabled-shared.yml'
@@ -33,6 +37,12 @@ jobs:
           ref: d47d86b363824c718d9c165124cb55bbed12e0f9
           path: companions/zog
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zog144/image-build
+          ref: 9794fc2cc7a6ff72bb93cba52d9ad95e86302131
+          path: companions/image-build
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -41,15 +51,16 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C companions/box-control rev-parse HEAD)" = 007bc2ff8b87ee2270b74a1adb7b7ca46e83132c
           test "$(git -C companions/zog rev-parse HEAD)" = d47d86b363824c718d9c165124cb55bbed12e0f9
+          test "$(git -C companions/image-build rev-parse HEAD)" = 9794fc2cc7a6ff72bb93cba52d9ad95e86302131
           python -m venv "$RUNNER_TEMP/shared-venv"
           py="$RUNNER_TEMP/shared-venv/bin/python"
           "$py" -m pip install 'pytest>=8,<10' 'dbus-next==0.2.3'
-          "$py" -m pip install --no-deps . companions/box-control/box-control
+          "$py" -m pip install --no-deps . companions/box-control/box-control companions/image-build
           site="$("$py" -c 'import sysconfig;print(sysconfig.get_path("purelib"))')"
           # Same independently pinned supporting namespace as existing Root CI;
           # never shadow the two installed controller wheels.
           for item in "$GITHUB_WORKSPACE"/companions/zog/src/zog/*; do
-            case "$(basename "$item")" in __init__.py|__pycache__|root_control|box_control) continue;; esac
+            case "$(basename "$item")" in __init__.py|__pycache__|root_control|box_control|image_build) continue;; esac
             test ! -e "$site/zog/$(basename "$item")"
             cp -a "$item" "$site/zog/$(basename "$item")"
           done
