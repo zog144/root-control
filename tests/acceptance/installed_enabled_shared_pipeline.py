@@ -47,16 +47,37 @@ assert control.project.is_inside_home()
 if request['method']=='capabilities':
     result=control.systemd_transport.shared_compilation(
         'capabilities',project_root=control.project.path)
-elif request['method']=='abandoned_preflight':
+elif request['method'] in ('producer_open','producer_abandon','abandoned_preflight'):
     from types import SimpleNamespace
-    from zog.image_build.cleanup import abandoned_workspaces
-    assert Path(__import__('zog.image_build.cleanup',fromlist=['x']).__file__).resolve().is_relative_to(Path(sys.prefix))
-    config=dict(project_root=request['project'],socket_path=request['socket'])
-    execute=SimpleNamespace(control=control,configuration=lambda:config)
-    builder=SimpleNamespace(state=control.project.state_dir,runner=SimpleNamespace(execute=execute))
+    from zog.image_build.configuration import configured_runner
+    from zog.image_build import cleanup, shared_compilation as producer
     from zog.image_build.engine import ImageBuild
-    with ImageBuild.locked(builder):
-        result=abandoned_workspaces(builder,apply=True,locked=True)
+    assert Path(cleanup.__file__).resolve().is_relative_to(Path(sys.prefix))
+    runner=configured_runner(Path(request['kwargs']['config']),control.project.state_dir)
+    builder=SimpleNamespace(state=control.project.state_dir,runner=runner)
+    if request['method']=='abandoned_preflight':
+        with ImageBuild.locked(builder):
+            if request['kwargs'].get('interrupt'):
+                # Inject only a local deletion failure, after real proof and
+                # durable intent, then retry with the unmodified cleanup path.
+                def cut(_path):raise OSError("fixture cut before local discard")
+                cleanup.discard_staging=cut
+            result=cleanup.abandoned_workspaces(builder,apply=True,locked=True)
+    else:
+        opening=request['kwargs']['opening']
+        attempt=builder.state/'image-build/attempts'/opening['attempt_id']
+        if request['method']=='producer_open':
+            root=Path(opening['compiler_root'])
+            selection=SimpleNamespace(root=root,generation=opening['compiler_generation'],
+                manifest=json.loads((root.parent/'manifest.json').read_text()))
+            builder._pipeline_record=dict(pipeline_id=opening['pipeline_id'],shared_open_plan=opening)
+            builder.integrity_policy=opening['integrity_policy']
+            with ImageBuild.locked(builder):
+                producer.SharedCompilation(builder,attempt,selection,opening['package_order'])
+            result=True
+        else:
+            with ImageBuild.locked(builder):producer.abandon(builder,attempt)
+            result=json.loads((attempt/'shared-compilation/release.json').read_text())['receipt']
 else:
     result=getattr(control,request['method'])(*request['args'],**request['kwargs'])
 print(json.dumps(result,sort_keys=True))
@@ -273,18 +294,30 @@ def main():
             opening=dict(f.open,pipeline_id=pipeline,attempt_id=attempt,root_id=rid)
             grant2=dict(grant,selection=opening)
             live=approvals/e.SharedExecution._grant_name(f.project,rid)
-            fixture.save(live,grant2);live.chmod(0o600)
-            release=client("shared_abandon_open",opening,s.digest(opening))
-            assert release["state"]=="released",release
-            live.rename(retired/live.name)
             base=f.project/"state/image-build"
             attempt_path=base/"attempts"/attempt
             evidence=attempt_path/"shared-compilation"
-            binding={k:v for k,v in opening.items() if k!="operation"}
-            req=dict(operation="release",root_id=rid,reason="abandoned")
-            fixture.save(evidence/"binding.json",binding)
-            fixture.save(evidence/"open.json",dict(schema=1,request=opening,request_id=s.digest(opening)))
-            fixture.save(evidence/"release.json",dict(schema=1,request=req,request_id=s.digest(req),receipt=release))
+            client_config=f.project/"controller-fixture.json"
+            fixture.save(client_config,dict(project_root=str(f.project),socket_path=str(socket),
+                startup_timeout_seconds=15,execution_timeout_seconds=20,termination_grace_seconds=3,
+                wait_timeout_seconds=0,transport_timeout_seconds=30,
+                resource_limits={"thread-count-maximum":32,"memory-maximum-bytes":128*1024*1024}))
+            os.chown(client_config,uid,gid)
+            fixture.save(live,grant2);live.chmod(0o600)
+            # A disposable substituted compiler directory makes the actual
+            # daemon refuse this opening before a root record is created.
+            held=f.source.with_name("fixture-original-root")
+            f.source.rename(held);f.source.mkdir();os.chown(f.source,uid,gid)
+            try:
+                rejected=client("producer_open",opening=opening,config=str(client_config),check=False)
+            finally:
+                f.source.rmdir();held.rename(f.source)
+            assert rejected.returncode!=0 and (evidence/"open.json").is_file(),rejected.stderr
+            assert "receipt" not in json.loads((evidence/"open.json").read_text())
+            assert not (store/hashlib.sha256(str(f.project).encode()).hexdigest()/rid).exists()
+            release=client("producer_abandon",opening=opening,config=str(client_config))
+            assert release["state"]=="released",release
+            live.rename(retired/live.name)
             fixture.save(attempt_path/"status.json",dict(status="released",pipeline_id=pipeline))
             fixture.write(attempt_path/"composed/disposable","partial")
             policy=dict(compilation_environment="shared",controller=dict(project_root=str(f.project),socket_path=str(socket)))
@@ -292,9 +325,19 @@ def main():
                 attempts=dict(image=attempt),status="released",released=True,selection=str(f.source.parent),policy=policy))
             own_tree(base/"pipelines",uid,gid)
             own_tree(attempt_path,uid,gid)
-            report=client("abandoned_preflight")
+            # A distinct fresh opening is independently selected before cleanup;
+            # its grant may not authorize any previous opening or mutation.
+            newer=dict(opening,pipeline_id="e"*32,attempt_id="image-"+"f"*32)
+            newer["root_id"]=s.digest(dict(pipeline=newer["pipeline_id"],attempt=newer["attempt_id"],contract=s.CONTRACT))[:32]
+            new_live=approvals/e.SharedExecution._grant_name(f.project,newer["root_id"])
+            fixture.save(new_live,dict(grant,selection=newer));new_live.chmod(0o600)
+            assert client("capabilities")==CAPABILITIES
+            cut=client("abandoned_preflight",config=str(client_config),interrupt=True,check=False)
+            assert cut.returncode!=0 and "fixture cut before local discard" in cut.stderr,cut.stderr
+            assert json.loads((attempt_path/"abandoned-cleanup.json").read_text())["phase"]=="removing"
+            report=client("abandoned_preflight",config=str(client_config))
             assert not report["blocked"] and str(attempt_path/"composed") in report["removed"],report
-            assert client("abandoned_preflight")["removed"]==[]
+            assert client("abandoned_preflight",config=str(client_config))["removed"]==[]
             assert (evidence/"open.json").is_file() and (evidence/"release.json").is_file()
             print("INSTALLED_IMAGE_BUILD_ABANDONED_PREFLIGHT_PASS",flush=True)
             assert fixture.rows(f.source,True)==f.original
